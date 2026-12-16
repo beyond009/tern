@@ -14,22 +14,42 @@ pub const BUILTINS: &[(&str, &[Type], Option<Type>)] = &[
     ("callvalue", &[], Some(Type::U256)),
     ("timestamp", &[], Some(Type::U256)),
     ("number", &[], Some(Type::U256)),
+    ("this", &[], Some(Type::Address)),
+    ("balance", &[Type::Address], Some(Type::U256)),
     ("require", &[Type::Bool], None),
     ("revert", &[], None),
+    ("send_value", &[Type::Address, Type::U256], None),
 ];
+
+/// Built-ins that change state and so are not allowed in `view` functions.
+const STATE_CHANGING_BUILTINS: &[&str] = &["send_value"];
 
 pub fn builtin(name: &str) -> Option<(&'static [Type], Option<Type>)> {
     BUILTINS.iter().find(|(n, ..)| *n == name).map(|&(_, params, ret)| (params, ret))
 }
 
+/// The EVM's LOG4 has room for topic 0 (the signature hash) plus three indexed values.
+const MAX_INDEXED: usize = 3;
+
 pub fn check(c: &Contract) -> Result<()> {
     let mut storage = HashMap::new();
     for s in &c.storage {
-        if storage.insert(s.name.name.as_str(), s.ty).is_some() {
+        if storage.insert(s.name.name.as_str(), &s.ty).is_some() {
             return Err(Error::new(
                 s.name.span,
                 format!("storage variable `{}` is declared twice", s.name.name),
             ));
+        }
+    }
+
+    let mut events = HashMap::new();
+    for e in &c.events {
+        if events.insert(e.name.name.as_str(), e).is_some() {
+            return Err(Error::new(e.name.span, format!("event `{}` is declared twice", e.name.name)));
+        }
+        unique_names(e.params.iter().map(|p| &p.name))?;
+        if let Some(p) = e.params.iter().filter(|p| p.indexed).nth(MAX_INDEXED) {
+            return Err(Error::new(p.name.span, "an event can have at most 3 indexed parameters"));
         }
     }
 
@@ -46,6 +66,9 @@ pub fn check(c: &Contract) -> Result<()> {
         if fns.insert(name.name.as_str(), f).is_some() {
             return Err(Error::new(name.span, format!("function `{}` is defined twice", name.name)));
         }
+        if f.payable && !f.public {
+            return Err(Error::new(name.span, "only `pub` functions and `init` can be `payable`"));
+        }
         if f.public {
             let sig = f.abi_signature();
             let sel = crate::abi::selector(&sig);
@@ -53,36 +76,44 @@ pub fn check(c: &Contract) -> Result<()> {
                 return Err(Error::new(name.span, format!("selector of `{sig}` collides with `{other}`")));
             }
         }
-        let mut seen = HashSet::new();
-        for p in &f.params {
-            if !seen.insert(p.name.name.as_str()) {
-                return Err(Error::new(
-                    p.name.span,
-                    format!("parameter `{}` is declared twice", p.name.name),
-                ));
-            }
-        }
+    }
+    for f in c.fns.iter().chain(&c.init) {
+        unique_names(f.params.iter().map(|p| &p.name))?;
     }
 
-    let mut checker = Checker { storage, fns, scopes: vec![], ret: None, loops: 0 };
+    let mut checker = Checker { storage, events, fns, scopes: vec![], ret: None, loops: 0, view: None };
     for f in c.fns.iter().chain(&c.init) {
         checker.function(f)?;
     }
     Ok(())
 }
 
+fn unique_names<'a>(names: impl Iterator<Item = &'a Ident>) -> Result<()> {
+    let mut seen = HashSet::new();
+    for n in names {
+        if !seen.insert(n.name.as_str()) {
+            return Err(Error::new(n.span, format!("parameter `{}` is declared twice", n.name)));
+        }
+    }
+    Ok(())
+}
+
 struct Checker<'a> {
-    storage: HashMap<&'a str, Type>,
+    storage: HashMap<&'a str, &'a StorageTy>,
+    events: HashMap<&'a str, &'a EventDecl>,
     fns: HashMap<&'a str, &'a FnDecl>,
     scopes: Vec<HashMap<String, Type>>,
     ret: Option<Type>,
     loops: usize,
+    /// Name of the current function if it is `view`.
+    view: Option<&'a str>,
 }
 
 impl<'a> Checker<'a> {
-    fn function(&mut self, f: &FnDecl) -> Result<()> {
+    fn function(&mut self, f: &'a FnDecl) -> Result<()> {
         self.ret = f.ret;
         self.loops = 0;
+        self.view = f.view.then_some(f.name.name.as_str());
         self.scopes = vec![HashMap::new()];
         for p in &f.params {
             self.declare(&p.name, p.ty)?;
@@ -98,6 +129,14 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    /// Error if the current function is `view` and `what` would modify state.
+    fn not_in_view(&self, span: Span, what: &str) -> Result<()> {
+        match self.view {
+            Some(f) => Err(Error::new(span, format!("view function `{f}` cannot {what}"))),
+            None => Ok(()),
+        }
+    }
+
     fn declare(&mut self, name: &Ident, ty: Type) -> Result<()> {
         if self.storage.contains_key(name.name.as_str()) {
             return Err(Error::new(name.span, format!("`{}` shadows a storage variable", name.name)));
@@ -110,15 +149,38 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn lookup(&self, name: &str) -> Option<Type> {
-        self.scopes
-            .iter()
-            .rev()
-            .find_map(|s| s.get(name).copied())
-            .or_else(|| self.storage.get(name).copied())
+    fn local(&self, name: &str) -> Option<Type> {
+        self.scopes.iter().rev().find_map(|s| s.get(name).copied())
     }
 
-    fn block(&mut self, b: &Block) -> Result<()> {
+    /// The type of `name[keys...]` (no keys: a plain variable), and whether it lives in storage.
+    fn place(&mut self, name: &Ident, keys: &[Expr], span: Span) -> Result<(Type, bool)> {
+        if keys.is_empty()
+            && let Some(ty) = self.local(&name.name)
+        {
+            return Ok((ty, false));
+        }
+        let n = &name.name;
+        match (self.storage.get(n.as_str()), keys.len()) {
+            (None, _) => Err(Error::new(name.span, format!("cannot find variable `{n}`"))),
+            (Some(StorageTy::Value(ty)), 0) => Ok((*ty, true)),
+            (Some(StorageTy::Value(_)), _) => Err(Error::new(span, format!("`{n}` is not a mapping"))),
+            (Some(StorageTy::Mapping { keys: want, value }), _) => {
+                let (want, value) = (want.clone(), *value);
+                if keys.len() != want.len() {
+                    let msg = format!("mapping `{n}` needs {} key(s), found {}", want.len(), keys.len());
+                    return Err(Error::new(span, msg));
+                }
+                for (key, want) in keys.iter().zip(want) {
+                    let ty = self.value(key)?;
+                    expect_type(key, want, ty)?;
+                }
+                Ok((value, true))
+            }
+        }
+    }
+
+    fn block(&mut self, b: &'a Block) -> Result<()> {
         self.scopes.push(HashMap::new());
         for s in &b.stmts {
             self.stmt(s)?;
@@ -127,7 +189,7 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn stmt(&mut self, s: &Stmt) -> Result<()> {
+    fn stmt(&mut self, s: &'a Stmt) -> Result<()> {
         match &s.kind {
             StmtKind::Let { name, ty, value } => {
                 let actual = self.value(value)?;
@@ -137,14 +199,15 @@ impl<'a> Checker<'a> {
                 self.declare(name, actual)
             }
             StmtKind::Assign { target, op, value } => {
-                let ty = self.lookup(&target.name).ok_or_else(|| {
-                    Error::new(target.span, format!("cannot find variable `{}`", target.name))
-                })?;
+                let (ty, in_storage) = self.place(&target.name, &target.keys, target.span)?;
+                if in_storage {
+                    self.not_in_view(target.span, "write to storage")?;
+                }
                 let actual = self.value(value)?;
                 if op.is_some() && ty != Type::U256 {
                     return Err(Error::new(
                         target.span,
-                        format!("compound assignment needs a `u256`, `{}` is `{}`", target.name, ty.name()),
+                        format!("compound assignment needs a `u256`, found `{}`", ty.name()),
                     ));
                 }
                 expect_type(value, ty, actual)
@@ -183,8 +246,31 @@ impl<'a> Checker<'a> {
                 }
                 (Some(v), None) => Err(Error::new(v.span, "this function does not return a value")),
             },
+            StmtKind::Emit { event, args } => {
+                self.not_in_view(s.span, "emit events")?;
+                let decl = self
+                    .events
+                    .get(event.name.as_str())
+                    .ok_or_else(|| Error::new(event.span, format!("cannot find event `{}`", event.name)))?;
+                let params: Vec<Type> = decl.params.iter().map(|p| p.ty).collect();
+                self.args(&event.name, s.span, args, &params)
+            }
             StmtKind::Expr(e) => self.expr(e).map(|_| ()),
         }
+    }
+
+    fn args(&mut self, name: &str, span: Span, args: &[Expr], params: &[Type]) -> Result<()> {
+        if args.len() != params.len() {
+            return Err(Error::new(
+                span,
+                format!("`{name}` takes {} argument(s) but {} were given", params.len(), args.len()),
+            ));
+        }
+        for (arg, want) in args.iter().zip(params) {
+            let ty = self.value(arg)?;
+            expect_type(arg, *want, ty)?;
+        }
+        Ok(())
     }
 
     /// Type of an expression that must produce a value.
@@ -197,9 +283,30 @@ impl<'a> Checker<'a> {
         Ok(Some(match &e.kind {
             ExprKind::Int(_) => Type::U256,
             ExprKind::Bool(_) => Type::Bool,
-            ExprKind::Var(name) => self
-                .lookup(name)
-                .ok_or_else(|| Error::new(e.span, format!("cannot find variable `{name}`")))?,
+            ExprKind::Var(name) => {
+                let ident = Ident { name: name.clone(), span: e.span };
+                match self.place(&ident, &[], e.span) {
+                    Err(_) if matches!(self.storage.get(name.as_str()), Some(StorageTy::Mapping { .. })) => {
+                        let msg = format!("mapping `{name}` can only be used with keys, as in `{name}[key]`");
+                        return Err(Error::new(e.span, msg));
+                    }
+                    other => other?.0,
+                }
+            }
+            ExprKind::Index { name, keys } => self.place(name, keys, e.span)?.0,
+            ExprKind::Cast { ty, expr } => {
+                let from = self.value(expr)?;
+                let ok = match ty {
+                    Type::Address => matches!(from, Type::U256 | Type::Address),
+                    Type::U256 => true,
+                    Type::Bool => false,
+                };
+                if !ok {
+                    let msg = format!("cannot convert `{}` to `{}`", from.name(), ty.name());
+                    return Err(Error::new(e.span, msg));
+                }
+                *ty
+            }
             ExprKind::Unary { op, expr } => {
                 let ty = self.value(expr)?;
                 let want = match op {
@@ -242,27 +349,19 @@ impl<'a> Checker<'a> {
             ExprKind::Call { name, args } => {
                 let (params, ret): (Vec<Type>, Option<Type>) =
                     if let Some((params, ret)) = builtin(&name.name) {
+                        if STATE_CHANGING_BUILTINS.contains(&name.name.as_str()) {
+                            self.not_in_view(e.span, &format!("call `{}`", name.name))?;
+                        }
                         (params.to_vec(), ret)
                     } else if let Some(f) = self.fns.get(name.name.as_str()) {
+                        if !f.view {
+                            self.not_in_view(e.span, &format!("call non-view function `{}`", name.name))?;
+                        }
                         (f.params.iter().map(|p| p.ty).collect(), f.ret)
                     } else {
                         return Err(Error::new(name.span, format!("cannot find function `{}`", name.name)));
                     };
-                if args.len() != params.len() {
-                    return Err(Error::new(
-                        e.span,
-                        format!(
-                            "`{}` takes {} argument(s) but {} were given",
-                            name.name,
-                            params.len(),
-                            args.len()
-                        ),
-                    ));
-                }
-                for (arg, want) in args.iter().zip(params) {
-                    let ty = self.value(arg)?;
-                    expect_type(arg, want, ty)?;
-                }
+                self.args(&name.name, e.span, args, &params)?;
                 return Ok(ret);
             }
         }))
@@ -342,6 +441,41 @@ mod tests {
         assert_eq!(err("fn f() { let s = 1; }"), "`s` shadows a storage variable");
         assert_eq!(err("fn f() { let a = 1; let a = 2; }"), "`a` is already declared in this scope");
         assert_eq!(err("fn caller() {}"), "`caller` is a reserved name");
+    }
+
+    #[test]
+    fn mappings_events_and_view() {
+        let ok = "storage m: mapping(address => mapping(u256 => bool));
+            event E(indexed a: address, b: u256);
+            pub view fn get(a: address) -> bool { return m[a][1]; }
+            pub fn set(a: address) { m[a][2] = true; emit E(a, 1); }
+            pub payable fn pay() { send_value(caller(), u256(caller()) + callvalue()); }
+            fn cast() -> address { return address(1); }";
+        check_src(ok).unwrap();
+
+        let m = "storage m: mapping(address => mapping(u256 => bool)); event E(indexed a: address);";
+        let e = |body: &str| err(&format!("{m} {body}"));
+        assert_eq!(e("fn f() { let x = m; }"), "mapping `m` can only be used with keys, as in `m[key]`");
+        assert_eq!(e("fn f() { let x = m[caller()]; }"), "mapping `m` needs 2 key(s), found 1");
+        assert_eq!(e("fn f() { let x = m[1][1]; }"), "expected `address`, found `u256`");
+        assert_eq!(e("fn f() { let x = s[1]; }"), "`s` is not a mapping");
+        assert_eq!(e("fn f() { m[caller()][0] += 1; }"), "compound assignment needs a `u256`, found `bool`");
+        assert_eq!(e("fn f() { emit E(1); }"), "expected `address`, found `u256`");
+        assert_eq!(e("fn f() { emit F(); }"), "cannot find event `F`");
+        assert_eq!(e("view fn f() { s = 1; }"), "view function `f` cannot write to storage");
+        assert_eq!(e("view fn f() { m[caller()][0] = true; }"), "view function `f` cannot write to storage");
+        assert_eq!(e("view fn f() { emit E(caller()); }"), "view function `f` cannot emit events");
+        assert_eq!(e("view fn f() { g(); }"), "view function `f` cannot call non-view function `g`");
+        assert_eq!(
+            e("view fn f() { send_value(caller(), 1); }"),
+            "view function `f` cannot call `send_value`"
+        );
+        assert_eq!(e("payable fn f() {}"), "only `pub` functions and `init` can be `payable`");
+        assert_eq!(e("fn f() { let a = address(true); }"), "cannot convert `bool` to `address`");
+        assert_eq!(
+            err("event E(indexed a: u256, indexed b: u256, indexed c: u256, indexed d: u256);"),
+            "an event can have at most 3 indexed parameters"
+        );
     }
 
     #[test]

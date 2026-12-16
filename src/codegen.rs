@@ -22,6 +22,22 @@
 //! `[ret, v]`, then `SWAP1 JUMP`. Recursion works because each call gets a
 //! fresh frame on the stack.
 //!
+//! # Storage
+//!
+//! Slots follow Solidity's layout, so storage is readable by the same tools:
+//! value variables take one slot each in declaration order, and the entry
+//! `m[k]` of a mapping at slot `p` lives at `keccak256(k . p)`, with `k` and
+//! `p` as 32-byte words. Nested mappings apply the rule once per key.
+//!
+//! # Memory
+//!
+//! There is no allocator yet; memory has fixed uses:
+//!
+//! ```text
+//! 0x00..0x40   scratch for hashing mapping keys and for return values
+//! 0x80..       event data and constructor arguments
+//! ```
+//!
 //! # Program layout
 //!
 //! runtime: dispatcher -> ABI wrappers -> reachable functions -> shared revert/panic stubs
@@ -40,6 +56,9 @@ use crate::u256;
 const PANIC_OVERFLOW: u8 = 0x11;
 const PANIC_DIV_ZERO: u8 = 0x12;
 const PANIC_SELECTOR: u64 = 0x4e48_7b71;
+
+/// Start of the memory region for event data and constructor arguments.
+const DATA_START: u64 = 0x80;
 
 pub struct AbiEntry {
     pub signature: String,
@@ -98,6 +117,7 @@ struct Loop {
 struct Gen<'a> {
     asm: Asm,
     storage: HashMap<&'a str, u64>,
+    events: HashMap<&'a str, &'a EventDecl>,
     fns: HashMap<&'a str, &'a FnDecl>,
     fn_labels: HashMap<&'a str, Label>,
     /// Current stack height, relative to the start of the current function frame.
@@ -121,9 +141,11 @@ impl<'a> Gen<'a> {
         }
         let storage = c.storage.iter().enumerate().map(|(i, s)| (s.name.name.as_str(), i as u64)).collect();
         let init_end = asm.new_label("init_end");
+        let events = c.events.iter().map(|e| (e.name.name.as_str(), e)).collect();
         Gen {
             asm,
             storage,
+            events,
             fns,
             fn_labels,
             height: 0,
@@ -254,9 +276,10 @@ impl<'a> Gen<'a> {
         self.label(label);
         self.op(op::POP);
 
-        // Functions are non-payable: reject ETH.
-        self.op(op::CALLVALUE);
-        self.jump_if(revert);
+        if !f.payable {
+            self.op(op::CALLVALUE);
+            self.jump_if(revert);
+        }
 
         if !f.params.is_empty() {
             // calldatasize < 4 + 32 * n -> revert
@@ -271,24 +294,7 @@ impl<'a> Gen<'a> {
         for (i, p) in f.params.iter().enumerate() {
             self.push_u64(4 + 32 * i as u64);
             self.op(op::CALLDATALOAD);
-            // Reject dirty values, as solc does.
-            match p.ty {
-                Type::U256 => {}
-                Type::Bool => {
-                    // 1 < v -> revert
-                    self.dup(1, p.name.span)?;
-                    self.push_u64(1);
-                    self.op(op::LT);
-                    self.jump_if(revert);
-                }
-                Type::Address => {
-                    // v >> 160 != 0 -> revert
-                    self.dup(1, p.name.span)?;
-                    self.push_u64(0xa0);
-                    self.op(op::SHR);
-                    self.jump_if(revert);
-                }
-            }
+            self.validate(p)?;
         }
         let target = self.fn_labels[f.name.name.as_str()];
         self.jump(target);
@@ -308,16 +314,69 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
+    /// Reject dirty ABI values on top of the stack, as solc does.
+    fn validate(&mut self, p: &Param) -> Result<()> {
+        let revert = self.revert_label();
+        match p.ty {
+            Type::U256 => {}
+            Type::Bool => {
+                // 1 < v -> revert
+                self.dup(1, p.name.span)?;
+                self.push_u64(1);
+                self.op(op::LT);
+                self.jump_if(revert);
+            }
+            Type::Address => {
+                // v >> 160 != 0 -> revert
+                self.dup(1, p.name.span)?;
+                self.push_u64(0xa0);
+                self.op(op::SHR);
+                self.jump_if(revert);
+            }
+        }
+        Ok(())
+    }
+
     /// Creation code: run `init` (if any), then return the runtime code that follows the init code.
+    ///
+    /// Deployment data is `initcode . runtime . abi_encode(args)`, so constructor
+    /// arguments start right after the runtime code.
     fn init_entry(&mut self, runtime_len: usize) -> Result<()> {
         self.height = 0;
         let revert = self.revert_label();
-        self.op(op::CALLVALUE);
-        self.jump_if(revert);
+        let init = self.fns.get("init").copied();
+        if !init.is_some_and(|f| f.payable) {
+            self.op(op::CALLVALUE);
+            self.jump_if(revert);
+        }
 
-        if self.fns.contains_key("init") {
+        if let Some(init) = init {
+            let n = init.params.len() as u64;
+            if n > 0 {
+                // args_start = init_end + runtime_len
+                self.push_u64(runtime_len as u64);
+                self.push_label(self.init_end);
+                self.op(op::ADD);
+                // codesize < args_start + 32n -> revert
+                self.push_u64(32 * n);
+                self.dup(2, init.name.span)?;
+                self.op(op::ADD);
+                self.op(op::CODESIZE);
+                self.op(op::LT);
+                self.jump_if(revert);
+                // codecopy(DATA_START, args_start, 32n)
+                self.push_u64(32 * n);
+                self.swap(1, init.name.span)?;
+                self.push_u64(DATA_START);
+                self.op(op::CODECOPY);
+            }
             let ret = self.asm.new_label("init_ret");
             self.push_label(ret);
+            for (i, p) in init.params.iter().enumerate() {
+                self.push_u64(DATA_START + 32 * i as u64);
+                self.op(op::MLOAD);
+                self.validate(p)?;
+            }
             self.jump(self.fn_labels["init"]);
             self.label(ret);
             self.height = 0;
@@ -429,8 +488,8 @@ impl<'a> Gen<'a> {
                 let pos = self.height - 1;
                 self.scopes.last_mut().unwrap().push((name.name.as_str(), pos));
             }
-            StmtKind::Assign { target, op: bin, value } => match self.local(&target.name) {
-                Some(pos) => {
+            StmtKind::Assign { target, op: bin, value } => match self.local(&target.name.name) {
+                Some(pos) if target.keys.is_empty() => {
                     if let Some(bin) = bin {
                         self.dup(self.height - pos, target.span)?;
                         self.expr(value)?;
@@ -442,20 +501,23 @@ impl<'a> Gen<'a> {
                     self.swap(self.height - 1 - pos, target.span)?;
                     self.op(op::POP);
                 }
-                None => {
-                    let slot = self.storage[target.name.as_str()];
+                _ => {
                     if let Some(bin) = bin {
-                        self.push_u64(slot);
+                        // [slot] -> [slot, old] -> [slot, new] -> sstore(slot, new)
+                        self.slot(&target.name.name, &target.keys)?;
+                        self.dup(1, target.span)?;
                         self.op(op::SLOAD);
                         self.expr(value)?;
                         self.binop(*bin);
+                        self.swap(1, target.span)?;
                     } else {
                         self.expr(value)?;
+                        self.slot(&target.name.name, &target.keys)?;
                     }
-                    self.push_u64(slot);
                     self.op(op::SSTORE);
                 }
             },
+            StmtKind::Emit { event, args } => self.emit(event, args, s.span)?,
             StmtKind::If { cond, then, els } => {
                 let else_l = self.asm.new_label("else");
                 self.expr(cond)?;
@@ -512,6 +574,61 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
+    /// Push the storage slot of `name[keys...]` (or of the plain variable `name`).
+    fn slot(&mut self, name: &str, keys: &'a [Expr]) -> Result<()> {
+        self.push_u64(self.storage[name]);
+        for key in keys {
+            // [slot] -> keccak256(key . slot)
+            self.expr(key)?;
+            self.push(&[]);
+            self.op(op::MSTORE); // mstore(0x00, key)
+            self.push_u64(0x20);
+            self.op(op::MSTORE); // mstore(0x20, slot)
+            self.push_u64(0x40);
+            self.push(&[]);
+            self.op(op::KECCAK256);
+        }
+        Ok(())
+    }
+
+    /// `emit E(args)`: indexed arguments become topics, the rest are ABI-encoded as log data.
+    fn emit(&mut self, event: &Ident, args: &'a [Expr], span: Span) -> Result<()> {
+        let decl = self.events[event.name.as_str()];
+        // Evaluate every argument left to right first, so side effects keep source order.
+        let base = self.height;
+        for a in args {
+            self.expr(a)?;
+        }
+        let pos = |i: usize| base + i;
+
+        // Data: non-indexed arguments, one word each, from DATA_START.
+        let mut data_len = 0;
+        for (i, p) in decl.params.iter().enumerate() {
+            if !p.indexed {
+                self.dup(self.height - pos(i), span)?;
+                self.push_u64(DATA_START + data_len);
+                self.op(op::MSTORE);
+                data_len += 32;
+            }
+        }
+
+        // Stack for LOGn, top first: offset, size, topic0, topic1, ..
+        let indexed: Vec<usize> = (0..decl.params.len()).filter(|&i| decl.params[i].indexed).collect();
+        for &i in indexed.iter().rev() {
+            self.dup(self.height - pos(i), span)?;
+        }
+        self.push(&abi::keccak256(decl.signature().as_bytes()));
+        self.push_u64(data_len);
+        self.push_u64(DATA_START);
+        // LOGn counts every topic, including topic 0.
+        self.op(op::LOG0 + 1 + indexed.len() as u8);
+
+        while self.height > base {
+            self.op(op::POP);
+        }
+        Ok(())
+    }
+
     fn ret(&mut self, value: Option<&'a Expr>) -> Result<()> {
         let saved = self.height;
         match value {
@@ -554,6 +671,18 @@ impl<'a> Gen<'a> {
                     self.op(op::SLOAD);
                 }
             },
+            ExprKind::Index { name, keys } => {
+                self.slot(&name.name, keys)?;
+                self.op(op::SLOAD);
+            }
+            ExprKind::Cast { ty, expr } => {
+                self.expr(expr)?;
+                if *ty == Type::Address {
+                    // Keep the low 160 bits.
+                    self.push(&[0xff; 20]);
+                    self.op(op::AND);
+                }
+            }
             ExprKind::Unary { op: un, expr } => {
                 self.expr(expr)?;
                 self.op(match un {
@@ -598,6 +727,28 @@ impl<'a> Gen<'a> {
             "callvalue" => self.op(op::CALLVALUE),
             "timestamp" => self.op(op::TIMESTAMP),
             "number" => self.op(op::NUMBER),
+            "this" => self.op(op::ADDRESS),
+            "balance" => {
+                self.expr(&args[0])?;
+                self.op(op::BALANCE);
+            }
+            "send_value" => {
+                // call(gas, to, amount, 0, 0, 0, 0); revert unless it succeeded.
+                let revert = self.revert_label();
+                self.expr(&args[0])?;
+                self.expr(&args[1])?; // [to, amount]
+                for _ in 0..4 {
+                    self.push(&[]);
+                }
+                self.dup(5, name.span)?; // amount
+                self.dup(7, name.span)?; // to
+                self.op(op::GAS);
+                self.op(op::CALL);
+                self.op(op::ISZERO);
+                self.jump_if(revert);
+                self.op(op::POP);
+                self.op(op::POP);
+            }
             "require" => {
                 let revert = self.revert_label();
                 self.expr(&args[0])?;
@@ -716,9 +867,12 @@ fn stack_too_deep(n: usize, span: Span) -> Error {
 fn calls_in_block<'a>(b: &'a Block, out: &mut Vec<&'a str>) {
     for s in &b.stmts {
         match &s.kind {
-            StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } | StmtKind::Expr(value) => {
-                calls_in_expr(value, out)
+            StmtKind::Let { value, .. } | StmtKind::Expr(value) => calls_in_expr(value, out),
+            StmtKind::Assign { target, value, .. } => {
+                target.keys.iter().for_each(|k| calls_in_expr(k, out));
+                calls_in_expr(value, out);
             }
+            StmtKind::Emit { args, .. } => args.iter().for_each(|a| calls_in_expr(a, out)),
             StmtKind::Return(v) => v.iter().for_each(|v| calls_in_expr(v, out)),
             StmtKind::If { cond, then, els } => {
                 calls_in_expr(cond, out);
@@ -740,7 +894,8 @@ fn calls_in_expr<'a>(e: &'a Expr, out: &mut Vec<&'a str>) {
             out.push(&name.name);
             args.iter().for_each(|a| calls_in_expr(a, out));
         }
-        ExprKind::Unary { expr, .. } => calls_in_expr(expr, out),
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => calls_in_expr(expr, out),
+        ExprKind::Index { keys, .. } => keys.iter().for_each(|k| calls_in_expr(k, out)),
         ExprKind::Binary { lhs, rhs, .. } => {
             calls_in_expr(lhs, out);
             calls_in_expr(rhs, out);

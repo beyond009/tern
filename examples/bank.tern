@@ -1,0 +1,29 @@
+// Holds ETH for its depositors. Shows payable functions and sending ETH.
+contract Bank {
+    event Deposit(indexed who: address, amount: u256);
+    event Withdrawal(indexed who: address, amount: u256);
+
+    storage deposits: mapping(address => u256);
+
+    pub payable fn deposit() {
+        require(callvalue() > 0);
+        deposits[caller()] += callvalue();
+        emit Deposit(caller(), callvalue());
+    }
+
+    pub fn withdraw(amount: u256) {
+        // Update state before sending ETH (checks-effects-interactions),
+        // so a re-entrant call sees the reduced balance.
+        deposits[caller()] -= amount;
+        send_value(caller(), amount);
+        emit Withdrawal(caller(), amount);
+    }
+
+    pub view fn depositOf(who: address) -> u256 {
+        return deposits[who];
+    }
+
+    pub view fn reserves() -> u256 {
+        return balance(this());
+    }
+}

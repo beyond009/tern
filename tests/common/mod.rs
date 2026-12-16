@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use revm::context::{Context, TxEnv};
 use revm::context_interface::result::ExecutionResult;
 use revm::database::InMemoryDB;
-use revm::primitives::{Address, Bytes, TxKind, U256};
+use revm::primitives::{Address, Bytes, Log, TxKind, U256};
 use revm::state::AccountInfo;
 use revm::{ExecuteCommitEvm, MainBuilder, MainContext};
 
@@ -51,6 +51,8 @@ pub struct Chain {
     db: InMemoryDB,
     nonces: HashMap<Address, u64>,
     pub last_gas: u64,
+    /// Logs emitted by the most recent transaction.
+    pub logs: Vec<Log>,
 }
 
 impl Chain {
@@ -60,7 +62,7 @@ impl Chain {
             let info = AccountInfo { balance: U256::from(10u128.pow(20)), ..Default::default() };
             db.insert_account_info(who, info);
         }
-        Chain { db, nonces: HashMap::new(), last_gas: 0 }
+        Chain { db, nonces: HashMap::new(), last_gas: 0, logs: vec![] }
     }
 
     fn exec(&mut self, from: Address, kind: TxKind, data: Vec<u8>, value: U256) -> ExecutionResult {
@@ -78,6 +80,7 @@ impl Chain {
         let mut evm = Context::mainnet().with_db(&mut self.db).build_mainnet();
         let result = evm.transact_commit(tx).expect("transaction is valid");
         self.last_gas = result.tx_gas_used();
+        self.logs = result.logs().to_vec();
         result
     }
 
@@ -87,12 +90,46 @@ impl Chain {
     }
 
     pub fn try_deploy(&mut self, src: &str, from: Address, value: U256) -> Result<Address, ExecutionResult> {
+        self.deploy_with(src, from, value, &[])
+    }
+
+    /// Deploy with ABI-encoded constructor arguments appended to the init code.
+    pub fn deploy_with(
+        &mut self,
+        src: &str,
+        from: Address,
+        value: U256,
+        args: &[U256],
+    ) -> Result<Address, ExecutionResult> {
         let compiled = tern::compile(src).unwrap_or_else(|e| panic!("{}", e.render("test.tern", src)));
-        let result = self.exec(from, TxKind::Create, compiled.initcode, value);
+        let mut data = compiled.initcode;
+        for a in args {
+            data.extend_from_slice(&a.to_be_bytes::<32>());
+        }
+        self.deploy_raw(from, data, value)
+    }
+
+    pub fn deploy_raw(
+        &mut self,
+        from: Address,
+        data: Vec<u8>,
+        value: U256,
+    ) -> Result<Address, ExecutionResult> {
+        let result = self.exec(from, TxKind::Create, data, value);
         match result.created_address() {
             Some(addr) if result.is_success() => Ok(addr),
             _ => Err(result),
         }
+    }
+
+    pub fn storage(&mut self, addr: Address, slot: U256) -> U256 {
+        use revm::Database;
+        self.db.storage(addr, slot).unwrap()
+    }
+
+    pub fn balance(&mut self, addr: Address) -> U256 {
+        use revm::Database;
+        self.db.basic(addr).unwrap().map(|a| a.balance).unwrap_or_default()
     }
 
     pub fn code(&mut self, addr: Address) -> Vec<u8> {
@@ -118,6 +155,10 @@ impl Chain {
         self.call_raw(from, to, data, U256::ZERO)
     }
 
+    pub fn call_value(&mut self, from: Address, to: Address, sig: &str, value: U256) -> Outcome {
+        self.call_raw(from, to, tern::abi::selector(sig).to_vec(), value)
+    }
+
     pub fn call_raw(&mut self, from: Address, to: Address, data: Vec<u8>, value: U256) -> Outcome {
         match self.exec(from, TxKind::Call(to), data, value) {
             ExecutionResult::Success { output, .. } => Outcome::Success(output.into_data().to_vec()),
@@ -137,4 +178,19 @@ pub fn addr_word(a: Address) -> U256 {
 
 pub fn example(name: &str) -> String {
     std::fs::read_to_string(format!("{}/examples/{name}.tern", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+/// Solidity's mapping slot: `keccak256(key . slot)`.
+pub fn mapping_slot(key: U256, slot: U256) -> U256 {
+    let mut buf = key.to_be_bytes::<32>().to_vec();
+    buf.extend_from_slice(&slot.to_be_bytes::<32>());
+    U256::from_be_bytes(tern::abi::keccak256(&buf))
+}
+
+pub fn topic(sig: &str) -> revm::primitives::B256 {
+    tern::abi::keccak256(sig.as_bytes()).into()
+}
+
+pub fn word_topic(v: U256) -> revm::primitives::B256 {
+    v.to_be_bytes::<32>().into()
 }

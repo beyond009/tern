@@ -4,15 +4,22 @@
 //!
 //! ```text
 //! contract  := "contract" IDENT "{" item* "}"
-//! item      := "storage" IDENT ":" type ";"
-//!            | "init" block
-//!            | "pub"? "fn" IDENT "(" params? ")" ("->" type)? block
+//! item      := "storage" IDENT ":" storage-type ";"
+//!            | "event" IDENT "(" ("indexed"? IDENT ":" type),* ")" ";"
+//!            | "payable"? "init" ("(" params ")")? block
+//!            | "pub"? ("payable" | "view")? "fn" IDENT "(" params ")" ("->" type)? block
+//! storage-type := type | "mapping" "(" type "=>" storage-type ")"
 //! stmt      := "let" IDENT (":" type)? "=" expr ";"
-//!            | IDENT ("=" | "+=" | "-=" | "*=") expr ";"
+//!            | place ("=" | "+=" | "-=" | "*=") expr ";"
 //!            | "if" expr block ("else" (if-stmt | block))?
 //!            | "while" expr block
 //!            | "break" ";" | "continue" ";" | "return" expr? ";"
+//!            | "emit" IDENT "(" args ")" ";"
 //!            | expr ";"
+//! place     := IDENT ("[" expr "]")*
+//! primary   := INT | "true" | "false" | "(" expr ")"
+//!            | IDENT | IDENT "(" args ")" | IDENT ("[" expr "]")+
+//!            | ("address" | "u256") "(" expr ")"
 //! ```
 //!
 //! Operator precedence follows Rust: bitwise operators bind tighter than
@@ -64,10 +71,6 @@ const COMPARISON_PREC: u8 = 3;
 impl Parser {
     fn peek(&self) -> &Tok {
         &self.tokens[self.pos].tok
-    }
-
-    fn peek_at(&self, n: usize) -> &Tok {
-        &self.tokens[(self.pos + n).min(self.tokens.len() - 1)].tok
     }
 
     fn span(&self) -> Span {
@@ -124,11 +127,51 @@ impl Parser {
         Ok(ty)
     }
 
+    /// `mapping(K => V)`, possibly nested, or a plain value type.
+    fn storage_ty(&mut self) -> Result<StorageTy> {
+        if !self.eat(Tok::Mapping) {
+            return Ok(StorageTy::Value(self.ty()?));
+        }
+        self.expect(Tok::LParen)?;
+        let key = self.ty()?;
+        self.expect(Tok::FatArrow)?;
+        let inner = self.storage_ty()?;
+        self.expect(Tok::RParen)?;
+        Ok(match inner {
+            StorageTy::Value(value) => StorageTy::Mapping { keys: vec![key], value },
+            StorageTy::Mapping { mut keys, value } => {
+                keys.insert(0, key);
+                StorageTy::Mapping { keys, value }
+            }
+        })
+    }
+
+    /// A comma-separated list between `(` and `)`.
+    fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<(Vec<T>, Span)> {
+        self.expect(Tok::LParen)?;
+        let mut items = Vec::new();
+        while *self.peek() != Tok::RParen {
+            items.push(item(self)?);
+            if !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        let end = self.expect(Tok::RParen)?;
+        Ok((items, end))
+    }
+
+    fn param(&mut self) -> Result<Param> {
+        let name = self.ident()?;
+        self.expect(Tok::Colon)?;
+        let ty = self.ty()?;
+        Ok(Param { name, ty })
+    }
+
     fn contract(&mut self) -> Result<Contract> {
         self.expect(Tok::Contract)?;
         let name = self.ident()?;
         self.expect(Tok::LBrace)?;
-        let mut contract = Contract { name, storage: vec![], init: None, fns: vec![] };
+        let mut contract = Contract { name, storage: vec![], events: vec![], init: None, fns: vec![] };
 
         loop {
             match self.peek() {
@@ -140,45 +183,59 @@ impl Parser {
                     self.bump();
                     let name = self.ident()?;
                     self.expect(Tok::Colon)?;
-                    let ty = self.ty()?;
+                    let ty = self.storage_ty()?;
                     self.expect(Tok::Semi)?;
                     contract.storage.push(StorageDecl { name, ty });
                 }
-                Tok::Init => {
-                    let span = self.bump().span;
-                    if contract.init.is_some() {
-                        return Err(Error::new(span, "a contract can only have one `init` block"));
-                    }
-                    let body = self.block()?;
-                    let name = Ident { name: "init".into(), span };
-                    contract.init = Some(FnDecl { name, public: false, params: vec![], ret: None, body });
+                Tok::Event => {
+                    self.bump();
+                    let name = self.ident()?;
+                    let (params, _) = self.list(|p| {
+                        let indexed = p.eat(Tok::Indexed);
+                        let Param { name, ty } = p.param()?;
+                        Ok(EventParam { name, ty, indexed })
+                    })?;
+                    self.expect(Tok::Semi)?;
+                    contract.events.push(EventDecl { name, params });
                 }
-                Tok::Pub | Tok::Fn => contract.fns.push(self.function()?),
-                _ => return Err(self.unexpected("`storage`, `init`, `fn` or `}`")),
+                Tok::Init => self.init(&mut contract, false)?,
+                Tok::Payable if *self.peek_next() == Tok::Init => {
+                    self.bump();
+                    self.init(&mut contract, true)?;
+                }
+                Tok::Pub | Tok::Fn | Tok::Payable | Tok::View => contract.fns.push(self.function()?),
+                _ => return Err(self.unexpected("`storage`, `event`, `init`, `fn` or `}`")),
             }
         }
         Ok(contract)
     }
 
+    fn peek_next(&self) -> &Tok {
+        &self.tokens[(self.pos + 1).min(self.tokens.len() - 1)].tok
+    }
+
+    fn init(&mut self, contract: &mut Contract, payable: bool) -> Result<()> {
+        let span = self.expect(Tok::Init)?;
+        if contract.init.is_some() {
+            return Err(Error::new(span, "a contract can only have one `init` block"));
+        }
+        let params = if *self.peek() == Tok::LParen { self.list(Self::param)?.0 } else { vec![] };
+        let body = self.block()?;
+        let name = Ident { name: "init".into(), span };
+        contract.init = Some(FnDecl { name, public: false, payable, view: false, params, ret: None, body });
+        Ok(())
+    }
+
     fn function(&mut self) -> Result<FnDecl> {
         let public = self.eat(Tok::Pub);
+        let payable = self.eat(Tok::Payable);
+        let view = !payable && self.eat(Tok::View);
         self.expect(Tok::Fn)?;
         let name = self.ident()?;
-        self.expect(Tok::LParen)?;
-        let mut params = Vec::new();
-        while *self.peek() != Tok::RParen {
-            let name = self.ident()?;
-            self.expect(Tok::Colon)?;
-            let ty = self.ty()?;
-            params.push(Param { name, ty });
-            if !self.eat(Tok::Comma) {
-                break;
-            }
-        }
-        self.expect(Tok::RParen)?;
+        let (params, _) = self.list(Self::param)?;
         let ret = if self.eat(Tok::Arrow) { Some(self.ty()?) } else { None };
         let body = self.block()?;
-        Ok(FnDecl { name, public, params, ret, body })
+        Ok(FnDecl { name, public, payable, view, params, ret, body })
     }
 
     fn block(&mut self) -> Result<Block> {
@@ -229,24 +286,37 @@ impl Parser {
                 self.expect(Tok::Semi)?;
                 StmtKind::Return(value)
             }
-            Tok::Ident(_)
-                if matches!(self.peek_at(1), Tok::Eq | Tok::PlusEq | Tok::MinusEq | Tok::StarEq) =>
-            {
-                let target = self.ident()?;
-                let op = match self.bump().tok {
+            Tok::Emit => {
+                self.bump();
+                let event = self.ident()?;
+                let (args, _) = self.list(Self::expr)?;
+                self.expect(Tok::Semi)?;
+                StmtKind::Emit { event, args }
+            }
+            _ => {
+                // Parse an expression; if an assignment operator follows, it was a place.
+                let expr = self.expr()?;
+                let op = match self.peek() {
+                    Tok::Eq => None,
                     Tok::PlusEq => Some(BinOp::Add),
                     Tok::MinusEq => Some(BinOp::Sub),
                     Tok::StarEq => Some(BinOp::Mul),
-                    _ => None,
+                    _ => {
+                        self.expect(Tok::Semi)?;
+                        return Ok(Stmt { kind: StmtKind::Expr(expr), span: start.to(self.prev_span()) });
+                    }
                 };
+                let target = match expr.kind {
+                    ExprKind::Var(name) => {
+                        Place { name: Ident { name, span: expr.span }, keys: vec![], span: expr.span }
+                    }
+                    ExprKind::Index { name, keys } => Place { name, keys, span: expr.span },
+                    _ => return Err(Error::new(expr.span, "cannot assign to this expression")),
+                };
+                self.bump();
                 let value = self.expr()?;
                 self.expect(Tok::Semi)?;
                 StmtKind::Assign { target, op, value }
-            }
-            _ => {
-                let expr = self.expr()?;
-                self.expect(Tok::Semi)?;
-                StmtKind::Expr(expr)
             }
         };
         Ok(Stmt { kind, span: start.to(self.prev_span()) })
@@ -328,18 +398,29 @@ impl Parser {
                 let end = self.expect(Tok::RParen)?;
                 return Ok(Expr { kind: inner.kind, span: span.to(end) });
             }
+            Tok::Address | Tok::U256 if *self.peek_next() == Tok::LParen => {
+                let ty = self.ty()?;
+                self.expect(Tok::LParen)?;
+                let expr = self.expr()?;
+                let end = self.expect(Tok::RParen)?;
+                return Ok(Expr { kind: ExprKind::Cast { ty, expr: Box::new(expr) }, span: span.to(end) });
+            }
             Tok::Ident(_) => {
                 let name = self.ident()?;
-                if self.eat(Tok::LParen) {
-                    let mut args = Vec::new();
-                    while *self.peek() != Tok::RParen {
-                        args.push(self.expr()?);
-                        if !self.eat(Tok::Comma) {
-                            break;
-                        }
-                    }
-                    let end = self.expect(Tok::RParen)?;
+                if *self.peek() == Tok::LParen {
+                    let (args, end) = self.list(Self::expr)?;
                     return Ok(Expr { kind: ExprKind::Call { name, args }, span: span.to(end) });
+                }
+                if *self.peek() == Tok::LBracket {
+                    let mut keys = Vec::new();
+                    while self.eat(Tok::LBracket) {
+                        keys.push(self.expr()?);
+                        self.expect(Tok::RBracket)?;
+                    }
+                    return Ok(Expr {
+                        kind: ExprKind::Index { name, keys },
+                        span: span.to(self.prev_span()),
+                    });
                 }
                 ExprKind::Var(name.name)
             }
@@ -372,6 +453,10 @@ mod tests {
             ExprKind::Int(v) => crate::u256::minimal_bytes(v).last().copied().unwrap_or(0).to_string(),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Var(n) => n.clone(),
+            ExprKind::Index { name, keys } => {
+                format!("{}{}", name.name, keys.iter().map(|k| format!("[{}]", show(k))).collect::<String>())
+            }
+            ExprKind::Cast { ty, expr } => format!("{}({})", ty.name(), show(expr)),
             ExprKind::Call { name, args } => {
                 format!("{}({})", name.name, args.iter().map(show).collect::<Vec<_>>().join(","))
             }
@@ -413,6 +498,38 @@ mod tests {
         assert_eq!(c.storage.len(), 1);
         assert!(c.init.is_some());
         assert_eq!(c.fns[0].abi_signature(), "get(uint256,bool)");
+    }
+
+    #[test]
+    fn m2_syntax() {
+        let c = parse_src(
+            "contract C {
+                event Transfer(indexed from: address, indexed to: address, amount: u256);
+                storage allowance: mapping(address => mapping(address => u256));
+                payable init(supply: u256) {}
+                pub view fn get(a: address) -> u256 { return allowance[a][caller()]; }
+                pub payable fn pay() { allowance[caller()][this()] += callvalue(); emit Transfer(address(0), caller(), 1); }
+            }",
+        )
+        .unwrap();
+        assert_eq!(c.events[0].signature(), "Transfer(address,address,uint256)");
+        assert!(c.events[0].params[0].indexed && !c.events[0].params[2].indexed);
+        assert_eq!(
+            c.storage[0].ty,
+            StorageTy::Mapping { keys: vec![Type::Address, Type::Address], value: Type::U256 }
+        );
+        let init = c.init.as_ref().unwrap();
+        assert!(init.payable && init.params.len() == 1);
+        assert!(c.fns[0].view && !c.fns[0].payable);
+        assert!(c.fns[1].payable && c.fns[1].public);
+        assert_eq!(
+            show(&body_expr("m[a + 1][b] + address(0) + u256(x)")),
+            "((m[(a + 1)][b] + address(0)) + u256(x))"
+        );
+        assert_eq!(
+            parse_src("contract C { fn f() { f() = 1; } }").unwrap_err().msg,
+            "cannot assign to this expression"
+        );
     }
 
     #[test]

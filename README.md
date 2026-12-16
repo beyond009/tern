@@ -2,26 +2,39 @@
 
 A small, readable compiler from a Rust-flavoured smart-contract language to EVM bytecode, written in Rust.
 
-Tern is a learning project. The goal is a compiler whose every stage fits in your head: about 2,500 lines including unit tests,
+Tern is a learning project. The goal is a compiler whose every stage fits in your head: about 3,000 lines including unit tests,
 no dependencies beyond a Keccak hasher, and an end-to-end test suite that deploys the output on
 [revm](https://github.com/bluealloy/revm).
 
 ```rust
-contract Vault {
-    storage owner: address;
-    storage total: u256;
+contract Token {
+    event Transfer(indexed from: address, indexed to: address, amount: u256);
 
-    init {
-        owner = caller();
+    storage total_supply: u256;
+    storage balances: mapping(address => u256);
+
+    init(supply: u256) {
+        total_supply = supply;
+        balances[caller()] = supply;
+        emit Transfer(address(0), caller(), supply);
     }
 
-    pub fn record(amount: u256) -> u256 {
-        require(caller() == owner && amount > 0);
-        total += amount; // checked: reverts with Panic(0x11) on overflow
-        return total;
+    pub view fn balanceOf(owner: address) -> u256 {
+        return balances[owner];
+    }
+
+    pub fn transfer(to: address, amount: u256) -> bool {
+        require(to != address(0));
+        balances[caller()] -= amount; // checked: reverts with Panic(0x11) on underflow
+        balances[to] += amount;
+        emit Transfer(caller(), to, amount);
+        return true;
     }
 }
 ```
+
+The full ERC-20 in [`examples/token.tern`](examples/token.tern) has the same selectors, events and storage
+layout as its Solidity equivalent.
 
 ## Quick start
 
@@ -48,20 +61,28 @@ cargo test                                    # unit tests + revm end-to-end tes
 |---|---|
 | Types | `u256`, `bool`, `address` |
 | Storage | `storage name: ty;` (one slot each, in declaration order) |
-| Constructor | `init { ... }` |
+| Mappings | `storage m: mapping(address => mapping(address => u256));` then `m[a][b] += 1;` |
+| Events | `event Transfer(indexed from: address, amount: u256);` then `emit Transfer(a, x);` |
+| Constructor | `init { ... }`, `init(supply: u256) { ... }`, `payable init { ... }` |
 | External functions | `pub fn name(a: u256, b: bool) -> u256 { ... }` (ABI-compatible with Solidity) |
+| Modifiers | `pub payable fn` accepts ETH; `pub view fn` may not write storage, emit or send ETH |
 | Internal functions | `fn name(...) { ... }` (recursion supported) |
 | Variables | `let x = 1;` `let y: bool = true;` with block scoping and shadowing |
 | Assignment | `x = e;` `x += e;` `x -= e;` `x *= e;` |
 | Control flow | `if` / `else if` / `else`, `while`, `break`, `continue`, `return` |
 | Operators | `+ - * / %` (checked), `<< >> & \| ^ ~`, `== != < > <= >=`, `&& \|\| !` (short-circuit) |
-| Built-ins | `caller()`, `callvalue()`, `timestamp()`, `number()`, `require(cond)`, `revert()` |
+| Conversions | `address(x)` keeps the low 160 bits; `u256(a)` |
+| Built-ins | `caller()`, `callvalue()`, `timestamp()`, `number()`, `this()`, `balance(a)`, `send_value(to, amount)`, `require(cond)`, `revert()` |
 
 Semantics follow Solidity 0.8 where it matters for interoperability:
 
-- Selectors are `keccak256("name(uint256,bool)")[..4]`; arguments and return values use the standard ABI.
+- Selectors are `keccak256("name(uint256,bool)")[..4]`; arguments, constructor arguments and return values
+  use the standard ABI.
+- Storage layout matches Solidity: value variables take one slot each, and `m[k]` of a mapping at slot `p`
+  lives at `keccak256(k . p)`.
+- Events log `keccak256(signature)` as topic 0, indexed arguments as topics, and the rest as ABI-encoded data.
 - Arithmetic overflow and division by zero revert with `Panic(0x11)` / `Panic(0x12)`.
-- Functions and the constructor are non-payable.
+- Functions and the constructor are non-payable unless marked `payable`.
 - Dirty `bool` and `address` arguments, short calldata and unknown selectors revert.
 
 Operator precedence follows Rust: `a & b == c` is `(a & b) == c`, and comparisons cannot be chained.
@@ -99,12 +120,17 @@ callee:  stack on entry = [ret, arg0, .., argN]
 
 Every call gets a fresh frame on the stack, so recursion works until the EVM's 1024-slot stack runs out.
 
+### Memory
+
+There is no allocator yet; memory has fixed uses. `0x00..0x40` is scratch space for hashing mapping keys
+and for return values, and event data and constructor arguments are written from `0x80`.
+
 ### Program layout
 
 - **Runtime code** is the selector dispatcher, then one ABI wrapper per `pub fn` (decode, call, encode),
   then every function reachable from the wrappers, then shared revert and panic stubs.
-- **Init code** checks `callvalue`, runs `init`, then `CODECOPY`s the runtime code that is appended after it
-  and `RETURN`s it.
+- **Init code** checks `callvalue`, copies constructor arguments from the end of the deployment data, runs
+  `init`, then `CODECOPY`s the runtime code that is appended after it and `RETURN`s it.
 
 ## Roadmap
 
@@ -112,7 +138,8 @@ Tern is built in milestones, so each stage can be compared against the previous 
 
 - [x] **M1: direct codegen.** Everything above, with no optimizer. Output is correct but naive. For example,
   `while true` still tests the constant `1` on every iteration.
-- [ ] **M2: more language.** `mapping`, events, `emit`, constructor arguments, `view` functions, payable.
+- [x] **M2: more language.** Mappings (Solidity storage layout), events, constructor arguments, `payable`,
+  `view`, conversions, ETH transfers. Enough for a standard ERC-20.
 - [ ] **M3: an SSA IR.** Lower to basic blocks with φ-nodes, then add constant propagation (SCCP), dead-code
   elimination, CSE, small-loop unrolling, and a real stack scheduler in place of fixed variable slots.
 - [ ] **M4: measure.** Differential tests against solc and Solar with revm, and a run of
