@@ -1,0 +1,43 @@
+// Ownership, access control and guarded state changes.
+contract Vault {
+    storage owner: address;
+    storage locked: bool;
+    storage limit: u256;
+    storage total: u256;
+
+    init {
+        owner = caller();
+        limit = 1000;
+    }
+
+    fn only_owner() {
+        require(caller() == owner);
+    }
+
+    pub fn get_owner() -> address {
+        return owner;
+    }
+
+    pub fn set_owner(new_owner: address) {
+        only_owner();
+        owner = new_owner;
+    }
+
+    pub fn set_locked(value: bool) {
+        only_owner();
+        locked = value;
+    }
+
+    pub fn record(amount: u256) -> u256 {
+        require(!locked && amount > 0);
+        if total + amount > limit {
+            revert();
+        }
+        total += amount;
+        return total;
+    }
+
+    pub fn get_total() -> u256 {
+        return total;
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "tern"
+version = "0.1.0"
+edition = "2024"
+description = "A small, readable compiler from a Rust-flavoured contract language to EVM bytecode"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/beyond009/tern"
+keywords = ["evm", "compiler", "ethereum", "smart-contracts"]
+categories = ["compilers"]
+
+[dependencies]
+tiny-keccak = { version = "2.0.2", features = ["keccak"] }
+
+[dev-dependencies]
+revm = "43.0.3"
