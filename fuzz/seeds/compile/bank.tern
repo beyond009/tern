@@ -1,17 +1,19 @@
-// Holds ETH for its depositors. Shows payable functions and sending ETH.
+// Holds ETH for its depositors. Shows payable functions and sending ETH, and
+// effect declarations: the compiler proves that each function touches only the
+// caller's own deposit and sends ETH only to the caller.
 contract Bank {
     event Deposit(indexed who: address, amount: u256);
     event Withdrawal(indexed who: address, amount: u256);
 
     storage deposits: mapping(address => u256);
 
-    pub payable fn deposit() {
+    pub payable fn deposit() writes(deposits[caller]) emits(Deposit) {
         require(callvalue() > 0);
         deposits[caller()] += callvalue();
         emit Deposit(caller(), callvalue());
     }
 
-    pub fn withdraw(amount: u256) {
+    pub fn withdraw(amount: u256) writes(deposits[caller]) sends(caller) emits(Withdrawal) {
         // Update state before sending ETH (checks-effects-interactions),
         // so a re-entrant call sees the reduced balance.
         deposits[caller()] -= amount;

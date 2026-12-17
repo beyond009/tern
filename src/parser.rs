@@ -238,9 +238,11 @@ impl Parser {
             return Err(Error::new(span, "a contract can only have one `init` block"));
         }
         let params = if *self.peek() == Tok::LParen { self.list(Self::param)?.0 } else { vec![] };
+        let effects = self.effects()?;
         let body = self.block()?;
         let name = Ident { name: "init".into(), span };
-        contract.init = Some(FnDecl { name, public: false, payable, view: false, params, ret: None, body });
+        contract.init =
+            Some(FnDecl { name, public: false, payable, view: false, params, ret: None, effects, body });
         Ok(())
     }
 
@@ -252,8 +254,69 @@ impl Parser {
         let name = self.ident()?;
         let (params, _) = self.list(Self::param)?;
         let ret = if self.eat(Tok::Arrow) { Some(self.ty()?) } else { None };
+        let effects = self.effects()?;
         let body = self.block()?;
-        Ok(FnDecl { name, public, payable, view, params, ret, body })
+        Ok(FnDecl { name, public, payable, view, params, ret, effects, body })
+    }
+
+    /// Effect clauses between a signature and its body. `writes`, `sends` and
+    /// `emits` are keywords only here, followed by `(`.
+    fn effects(&mut self) -> Result<Option<EffectDecl>> {
+        let mut decl: Option<EffectDecl> = None;
+        let mut seen: Vec<String> = vec![];
+        while let Tok::Ident(word) = self.peek().clone() {
+            if !matches!(word.as_str(), "writes" | "sends" | "emits") || *self.peek_next() != Tok::LParen {
+                break;
+            }
+            let start = self.bump().span;
+            if seen.contains(&word) {
+                return Err(Error::new(start, format!("`{word}` is declared twice")));
+            }
+            seen.push(word.clone());
+            let d = decl.get_or_insert_with(|| EffectDecl { span: start, ..Default::default() });
+            let end = match word.as_str() {
+                "writes" => {
+                    let (writes, end) = self.list(|p| {
+                        let name = p.ident()?;
+                        let mut keys = vec![];
+                        while p.eat(Tok::LBracket) {
+                            keys.push(p.key()?);
+                            p.expect(Tok::RBracket)?;
+                        }
+                        Ok(WriteDecl { span: name.span.to(p.prev_span()), name, keys })
+                    })?;
+                    d.writes = writes;
+                    end
+                }
+                "sends" => {
+                    let (sends, end) = self.list(Self::key)?;
+                    d.sends = sends;
+                    end
+                }
+                _ => {
+                    let (emits, end) = self.list(Self::ident)?;
+                    d.emits = emits;
+                    end
+                }
+            };
+            d.span = d.span.to(end);
+        }
+        Ok(decl)
+    }
+
+    /// `caller` or `*` in an effect clause.
+    fn key(&mut self) -> Result<Key> {
+        match self.peek() {
+            Tok::Star => {
+                self.bump();
+                Ok(Key::Any)
+            }
+            Tok::Ident(n) if n == "caller" => {
+                self.bump();
+                Ok(Key::Caller)
+            }
+            _ => Err(self.unexpected("`caller` or `*`")),
+        }
     }
 
     fn block(&mut self) -> Result<Block> {

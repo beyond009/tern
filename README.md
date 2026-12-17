@@ -46,6 +46,7 @@ cargo run -- examples/math.tern --ir          # SSA form of every function
 cargo run -- examples/counter.tern --ssa      # compile function bodies through the SSA IR
 cargo run -- examples/math.tern --ir --opt    # the SSA form after SCCP, DCE and CFG clean-up
 cargo run -- examples/counter.tern --opt      # compile through the optimized SSA IR
+cargo run -- examples/token.tern --graph > token.svg  # what each entry point may do to state
 cargo test                                    # unit tests + revm end-to-end tests, on all three pipelines
 ```
 
@@ -71,6 +72,7 @@ cargo test                                    # unit tests + revm end-to-end tes
 | External functions | `pub fn name(a: u256, b: bool) -> u256 { ... }` (ABI-compatible with Solidity) |
 | Modifiers | `pub payable fn` accepts ETH; `pub view fn` may not write storage, emit or send ETH |
 | Internal functions | `fn name(...) { ... }` (recursion supported) |
+| Effect declarations | `pub fn withdraw(a: u256) writes(deposits[caller]) sends(caller) emits(Withdrawal) { ... }` |
 | Variables | `let x = 1;` `let y: bool = true;` with block scoping and shadowing |
 | Assignment | `x = e;` `x += e;` `x -= e;` `x *= e;` |
 | Control flow | `if` / `else if` / `else`, `while`, `break`, `continue`, `return` |
@@ -90,6 +92,28 @@ Semantics follow Solidity 0.8 where it matters for interoperability:
 - Dirty `bool` and `address` arguments, short calldata and unknown selectors revert.
 
 Operator precedence follows Rust: `a & b == c` is `(a & b) == c`, and comparisons cannot be chained.
+
+### Effect declarations
+
+A function may list everything it can do to state after its signature: `writes(...)` names storage
+variables, with `[caller]` or `[*]` for each mapping key; `sends(caller)` or `sends(*)` limits who can receive
+ETH; `emits(...)` names events. Once a function declares any clause, the declaration is complete, and the
+compiler proves that the body, through every internal call, stays inside it:
+
+```text
+error: `withdraw` may write `deposits[*]`, but it declares only `writes(deposits[caller])`
+ --> bank.tern:4:9
+  |
+4 |         deposits[from] -= amount;
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+`[caller]` holds only where the key is `caller()` itself, or a parameter that receives `caller()` and is never
+reassigned. A declaration is checked without assuming anything about the function's own arguments, so it
+holds for every call site. Functions without a declaration are not constrained.
+
+`tern --graph` draws the same analysis as an SVG: each entry point with what it may write, send, emit and
+read, and its proven declaration. A missing line means the effect cannot happen.
 
 ## How it works
 

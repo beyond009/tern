@@ -79,11 +79,45 @@ pub fn check(c: &Contract) -> Result<()> {
     }
     for f in c.fns.iter().chain(&c.init) {
         unique_names(f.params.iter().map(|p| &p.name))?;
+        if let Some(d) = &f.effects {
+            effect_decl(f, d, &storage, &events)?;
+        }
     }
 
     let mut checker = Checker { storage, events, fns, scopes: vec![], ret: None, loops: 0, view: None };
     for f in c.fns.iter().chain(&c.init) {
         checker.function(f)?;
+    }
+    Ok(())
+}
+
+/// An effect declaration must name real storage and events, with one key per
+/// mapping level. Whether the body keeps to it is [`crate::effects::verify`]'s job.
+fn effect_decl(
+    f: &FnDecl,
+    d: &EffectDecl,
+    storage: &HashMap<&str, &StorageTy>,
+    events: &HashMap<&str, &EventDecl>,
+) -> Result<()> {
+    if f.view {
+        return Err(Error::new(d.span, "`view` functions have no effects to declare"));
+    }
+    for w in &d.writes {
+        let n = &w.name.name;
+        let want = match storage.get(n.as_str()) {
+            None => return Err(Error::new(w.name.span, format!("cannot find storage variable `{n}`"))),
+            Some(StorageTy::Value(_)) => 0,
+            Some(StorageTy::Mapping { keys, .. }) => keys.len(),
+        };
+        if w.keys.len() != want {
+            let msg = format!("`{n}` needs {want} key(s) here, found {}", w.keys.len());
+            return Err(Error::new(w.span, msg));
+        }
+    }
+    for e in &d.emits {
+        if !events.contains_key(e.name.as_str()) {
+            return Err(Error::new(e.span, format!("cannot find event `{}`", e.name)));
+        }
     }
     Ok(())
 }

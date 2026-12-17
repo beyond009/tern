@@ -5,7 +5,7 @@ contract Vault {
     storage limit: u256;
     storage total: u256;
 
-    init {
+    init writes(owner, limit) {
         owner = caller();
         limit = 1000;
     }
@@ -18,17 +18,17 @@ contract Vault {
         return owner;
     }
 
-    pub fn set_owner(new_owner: address) {
+    pub fn set_owner(new_owner: address) writes(owner) {
         only_owner();
         owner = new_owner;
     }
 
-    pub fn set_locked(value: bool) {
+    pub fn set_locked(value: bool) writes(locked) {
         only_owner();
         locked = value;
     }
 
-    pub fn record(amount: u256) -> u256 {
+    pub fn record(amount: u256) -> u256 writes(total) {
         require(!locked && amount > 0);
         if total + amount > limit {
             revert();

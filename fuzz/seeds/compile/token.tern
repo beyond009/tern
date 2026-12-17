@@ -8,7 +8,7 @@ contract Token {
     storage balances: mapping(address => u256);                      // slot 1
     storage allowances: mapping(address => mapping(address => u256)); // slot 2
 
-    init(supply: u256) {
+    init(supply: u256) writes(total_supply, balances[caller]) emits(Transfer) {
         total_supply = supply;
         balances[caller()] = supply;
         emit Transfer(address(0), caller(), supply);
@@ -26,18 +26,22 @@ contract Token {
         return allowances[owner][spender];
     }
 
-    pub fn transfer(to: address, amount: u256) -> bool {
+    pub fn transfer(to: address, amount: u256) -> bool writes(balances[*]) emits(Transfer) {
         move(caller(), to, amount);
         return true;
     }
 
-    pub fn approve(spender: address, amount: u256) -> bool {
+    // Only the caller's own allowances, to any spender.
+    pub fn approve(spender: address, amount: u256) -> bool writes(allowances[caller][*]) emits(Approval) {
         allowances[caller()][spender] = amount;
         emit Approval(caller(), spender, amount);
         return true;
     }
 
-    pub fn transferFrom(from: address, to: address, amount: u256) -> bool {
+    // Only allowances granted to the caller.
+    pub fn transferFrom(from: address, to: address, amount: u256) -> bool
+        writes(allowances[*][caller], balances[*]) emits(Transfer)
+    {
         // Checked subtraction: spending more than allowed reverts with Panic(0x11).
         allowances[from][caller()] -= amount;
         move(from, to, amount);

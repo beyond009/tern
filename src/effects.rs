@@ -10,29 +10,13 @@
 //! the value is `caller()` itself, or a parameter that every call site in this
 //! context passes `caller()` and that the callee never rebinds. Anything else is
 //! [`Key::Any`]. So `deposits[caller]` means "only the sender's own entry".
-
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
+//!
+//! [`verify`] holds a function with an effect declaration to it: every effect
+//! its body may have, through any chain of calls, must be one it declares.
 
 use crate::ast::*;
-
-/// A mapping key or ETH recipient, as far as the analysis can pin it down.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Key {
-    /// Always `caller()`.
-    Caller,
-    /// Possibly anything.
-    Any,
-}
-
-impl fmt::Display for Key {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Key::Caller => "caller",
-            Key::Any => "*",
-        })
-    }
-}
+use crate::error::{Error, Result, Span};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Which keys of a variable a write can reach: empty for a plain variable.
 pub type KeyPattern = Vec<Key>;
@@ -69,6 +53,8 @@ pub struct Entry {
     /// directly or through the first statement of an internal function, so
     /// nothing below runs for any other sender.
     pub gate: Option<String>,
+    /// The effect declaration, which [`verify`] has proved the body keeps to.
+    pub declared: Option<String>,
     pub effects: Effects,
 }
 
@@ -87,7 +73,7 @@ pub fn summarize(c: &Contract) -> Summary {
     let fns: HashMap<&str, &FnDecl> = c.fns.iter().map(|f| (f.name.name.as_str(), f)).collect();
     let storage: HashSet<&str> = c.storage.iter().map(|s| s.name.name.as_str()).collect();
     let analyze = |f: &FnDecl, kind| {
-        let mut w = Walker { fns: &fns, storage: &storage, out: Effects::default(), seen: HashSet::new() };
+        let mut w = Walker::new(&fns, &storage, f, None);
         w.function(f, vec![false; f.params.len()]);
         w.out.via.remove(&f.name.name);
         for patterns in w.out.writes.values_mut() {
@@ -101,6 +87,7 @@ pub fn summarize(c: &Contract) -> Summary {
             view: f.view,
             payable: f.payable,
             gate: gate(f, &fns, &storage, 0),
+            declared: f.effects.as_ref().map(|d| d.to_string()),
             effects: w.out,
         }
     };
@@ -117,6 +104,23 @@ pub fn summarize(c: &Contract) -> Summary {
         events: c.events.iter().map(|e| e.name.name.clone()).collect(),
         entries,
     }
+}
+
+/// Check every function that declares its effects against what its body, and
+/// everything it calls, may do. Parameters are not assumed to hold `caller()`,
+/// so a declaration holds for every call site.
+pub fn verify(c: &Contract) -> Result<()> {
+    let fns: HashMap<&str, &FnDecl> = c.fns.iter().map(|f| (f.name.name.as_str(), f)).collect();
+    let storage: HashSet<&str> = c.storage.iter().map(|s| s.name.name.as_str()).collect();
+    for f in c.init.iter().chain(&c.fns) {
+        let Some(decl) = &f.effects else { continue };
+        let mut w = Walker::new(&fns, &storage, f, Some(decl));
+        w.function(f, vec![false; f.params.len()]);
+        if let Some(e) = w.error {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Whether every key `p` can reach is also reachable through `q`.
@@ -140,6 +144,13 @@ struct Walker<'a> {
     out: Effects,
     /// Functions already walked, with which parameters were bound to `caller()`.
     seen: HashSet<(String, Vec<bool>)>,
+    /// The function being analyzed, and its declaration when verifying it.
+    root: &'a str,
+    decl: Option<&'a EffectDecl>,
+    /// While inside a callee: the call in `root` that led there, and the callee.
+    site: Option<(Span, String)>,
+    /// The first effect found outside `decl`.
+    error: Option<Error>,
 }
 
 /// The parameters of the function being walked that hold `caller()`.
@@ -147,7 +158,75 @@ struct Ctx {
     caller_params: HashSet<String>,
 }
 
-impl Walker<'_> {
+impl<'a> Walker<'a> {
+    fn new(
+        fns: &'a HashMap<&'a str, &'a FnDecl>,
+        storage: &'a HashSet<&'a str>,
+        root: &'a FnDecl,
+        decl: Option<&'a EffectDecl>,
+    ) -> Self {
+        Walker {
+            fns,
+            storage,
+            out: Effects::default(),
+            seen: HashSet::new(),
+            root: &root.name.name,
+            decl,
+            site: None,
+            error: None,
+        }
+    }
+
+    fn write(&mut self, var: &str, pattern: KeyPattern, span: Span) {
+        if let Some(d) = self.decl
+            && !d.writes.iter().any(|w| w.name.name == var && covers(&w.keys, &pattern))
+        {
+            let keys: String = pattern.iter().map(|k| format!("[{k}]")).collect();
+            let allowed = d.writes.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+            self.violation(format!("write `{var}{keys}`"), "writes", &allowed, span);
+        }
+        self.out.writes.entry(var.to_string()).or_default().insert(pattern);
+    }
+
+    fn send(&mut self, to: Key, span: Span) {
+        if let Some(d) = self.decl
+            && !d.sends.iter().any(|k| *k == Key::Any || *k == to)
+        {
+            let allowed = d.sends.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+            self.violation(format!("send ETH to `{to}`"), "sends", &allowed, span);
+        }
+        self.out.sends.insert(to);
+    }
+
+    fn emit(&mut self, event: &str, span: Span) {
+        if let Some(d) = self.decl
+            && !d.emits.iter().any(|e| e.name == event)
+        {
+            let allowed = d.emits.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+            self.violation(format!("emit `{event}`"), "emits", &allowed, span);
+        }
+        self.out.emits.insert(event.to_string());
+    }
+
+    /// Record the first undeclared effect, at the call that leads to it if it
+    /// happens inside a callee.
+    fn violation(&mut self, what: String, clause: &str, allowed: &[String], span: Span) {
+        if self.error.is_some() {
+            return;
+        }
+        let (span, through) = match &self.site {
+            Some((call, callee)) => (*call, format!(" through `{callee}`")),
+            None => (span, String::new()),
+        };
+        let declared = if allowed.is_empty() {
+            format!("declares no `{clause}`")
+        } else {
+            format!("declares only `{clause}({})`", allowed.join(", "))
+        };
+        let msg = format!("`{}` may {what}{through}, but it {declared}", self.root);
+        self.error = Some(Error::new(span, msg));
+    }
+
     /// Walk `f` with `env[i]` telling whether argument `i` is `caller()`. A context
     /// already walked adds nothing new, which also ends recursion.
     fn function(&mut self, f: &FnDecl, env: Vec<bool>) {
@@ -184,7 +263,7 @@ impl Walker<'_> {
                         self.out.reads.insert(target.name.name.clone());
                     }
                     let pattern = target.keys.iter().map(|k| key(k, cx)).collect();
-                    self.out.writes.entry(target.name.name.clone()).or_default().insert(pattern);
+                    self.write(&target.name.name, pattern, s.span);
                 }
                 self.expr(value, cx);
             }
@@ -205,7 +284,7 @@ impl Walker<'_> {
                 for a in args {
                     self.expr(a, cx);
                 }
-                self.out.emits.insert(event.name.clone());
+                self.emit(&event.name, s.span);
             }
         }
     }
@@ -234,11 +313,18 @@ impl Walker<'_> {
                     self.expr(a, cx);
                 }
                 if name.name == "send_value" {
-                    self.out.sends.insert(key(&args[0], cx));
+                    self.send(key(&args[0], cx), e.span);
                 } else if let Some(f) = self.fns.get(name.name.as_str()) {
                     self.out.via.insert(name.name.clone());
                     let env = args.iter().map(|a| key(a, cx) == Key::Caller).collect();
+                    let outermost = self.site.is_none();
+                    if outermost {
+                        self.site = Some((e.span, name.name.clone()));
+                    }
                     self.function(f, env);
+                    if outermost {
+                        self.site = None;
+                    }
                 }
             }
         }
@@ -397,5 +483,112 @@ mod tests {
         assert_eq!(entry(&s, "effect_first").gate, None);
         // Recursion terminates.
         assert!(entry(&s, "rec").effects.writes.is_empty());
+    }
+
+    /// The error `verify` reports for a contract whose declarations do not hold.
+    fn violation(body: &str) -> (String, String) {
+        let src = format!(
+            "contract C {{
+                event E(a: u256);
+                event F(a: u256);
+                storage total: u256;
+                storage m: mapping(address => u256);
+                storage a: mapping(address => mapping(address => u256));
+                {body}
+            }}"
+        );
+        let err = crate::compile(&src).err().expect("compiles, but should not");
+        (err.msg, src[err.span.start..err.span.end].to_string())
+    }
+
+    #[test]
+    fn declarations_that_hold() {
+        for body in [
+            "pub fn f() writes(m[caller]) { m[caller()] = 1; }",
+            "pub fn f() writes(m[*]) { m[caller()] = 1; m[address(1)] = 2; }",
+            "pub fn f() writes(a[caller][*]) { a[caller()][address(1)] = 1; }",
+            "pub fn f() writes(total) emits(E) { total += 1; emit E(total); }",
+            "pub fn f() sends(caller) { send_value(caller(), 1); }",
+            "pub fn f() sends(*) { send_value(address(1), 1); }",
+            // An empty clause is a complete declaration of nothing.
+            "pub fn f() -> u256 writes() { return total; }",
+            // Effects through calls count, and caller() flows into parameters.
+            "pub fn f() writes(m[caller]) { g(caller()); } fn g(who: address) { m[who] = 1; }",
+            // Internal functions are checked with unknown arguments.
+            "fn g(who: address) writes(m[*]) { m[who] = 1; } pub fn f() { g(caller()); }",
+            "pub fn f(n: u256) writes(total) { if n > 0 { f(n - 1); } total = n; }",
+            "init writes(total) { total = 1; }",
+        ] {
+            let src = format!(
+                "contract C {{ event E(a: u256); storage total: u256; storage m: mapping(address => u256);
+                   storage a: mapping(address => mapping(address => u256)); {body} }}"
+            );
+            if let Err(e) = crate::compile(&src) {
+                panic!("{body}\n{}", e.msg);
+            }
+        }
+    }
+
+    #[test]
+    fn declarations_that_do_not_hold() {
+        assert_eq!(
+            violation("pub fn f(who: address) writes(m[caller]) { m[who] = 1; }"),
+            ("`f` may write `m[*]`, but it declares only `writes(m[caller])`".into(), "m[who] = 1;".into())
+        );
+        assert_eq!(
+            violation("pub fn f() writes(a[*][caller]) { a[caller()][address(1)] = 1; }"),
+            (
+                "`f` may write `a[caller][*]`, but it declares only `writes(a[*][caller])`".into(),
+                "a[caller()][address(1)] = 1;".into()
+            )
+        );
+        assert_eq!(
+            violation("pub fn f() emits(E) { total = 1; }"),
+            ("`f` may write `total`, but it declares no `writes`".into(), "total = 1;".into())
+        );
+        assert_eq!(
+            violation("pub fn f() writes(total) { emit F(1); }"),
+            ("`f` may emit `F`, but it declares no `emits`".into(), "emit F(1);".into())
+        );
+        assert_eq!(
+            violation("pub fn f() sends(caller) { send_value(address(1), 1); }"),
+            (
+                "`f` may send ETH to `*`, but it declares only `sends(caller)`".into(),
+                "send_value(address(1), 1)".into()
+            )
+        );
+        // Reported at the call in `f` that leads to the effect.
+        assert_eq!(
+            violation("pub fn f() writes() { g(); } fn g() { h(); } fn h() { total = 1; }"),
+            ("`f` may write `total` through `g`, but it declares no `writes`".into(), "g()".into())
+        );
+        // A declared parameter is not assumed to be caller().
+        assert_eq!(
+            violation("fn g(who: address) writes(m[caller]) { m[who] = 1; } pub fn f() { g(caller()); }"),
+            ("`g` may write `m[*]`, but it declares only `writes(m[caller])`".into(), "m[who] = 1;".into())
+        );
+        assert_eq!(
+            violation("init writes() { total = 1; }"),
+            ("`init` may write `total`, but it declares no `writes`".into(), "total = 1;".into())
+        );
+    }
+
+    #[test]
+    fn malformed_declarations() {
+        let err = |body: &str| violation(body).0;
+        assert_eq!(err("pub fn f() writes(m) {}"), "`m` needs 1 key(s) here, found 0");
+        assert_eq!(err("pub fn f() writes(total[caller]) {}"), "`total` needs 0 key(s) here, found 1");
+        assert_eq!(err("pub fn f() writes(nope) {}"), "cannot find storage variable `nope`");
+        assert_eq!(err("pub fn f() emits(Nope) {}"), "cannot find event `Nope`");
+        assert_eq!(err("pub view fn f() writes() {}"), "`view` functions have no effects to declare");
+        assert_eq!(err("pub fn f() writes() writes() {}"), "`writes` is declared twice");
+        assert_eq!(err("pub fn f() sends(owner) {}"), "expected `caller` or `*`, found identifier `owner`");
+    }
+
+    #[test]
+    fn effect_words_are_still_identifiers() {
+        let src = "contract C { storage writes: u256;
+            pub fn emits(sends: u256) -> u256 { writes = sends; return writes; } }";
+        assert!(crate::compile(src).is_ok());
     }
 }

@@ -1,5 +1,7 @@
 //! The abstract syntax tree produced by the parser.
 
+use std::fmt;
+
 use crate::error::Span;
 use crate::u256::U256;
 
@@ -101,7 +103,79 @@ pub struct FnDecl {
     pub view: bool,
     pub params: Vec<Param>,
     pub ret: Option<Type>,
+    /// `writes(..) sends(..) emits(..)`: everything the function may do to state.
+    /// `None` leaves the function unconstrained.
+    pub effects: Option<EffectDecl>,
     pub body: Block,
+}
+
+/// A mapping key or ETH recipient in an effect declaration or analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Key {
+    /// Always `caller()`.
+    Caller,
+    /// Possibly anything.
+    Any,
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Key::Caller => "caller",
+            Key::Any => "*",
+        })
+    }
+}
+
+/// The effect clauses after a function signature. Once a function has any, the
+/// declaration is complete: a kind of effect it does not list must not happen.
+#[derive(Debug, Clone, Default)]
+pub struct EffectDecl {
+    /// `writes(total, balances[caller], allowances[*][caller])`
+    pub writes: Vec<WriteDecl>,
+    /// `sends(caller)`: who may receive ETH through `send_value`.
+    pub sends: Vec<Key>,
+    /// `emits(Transfer)`
+    pub emits: Vec<Ident>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct WriteDecl {
+    pub name: Ident,
+    pub keys: Vec<Key>,
+    pub span: Span,
+}
+
+impl fmt::Display for WriteDecl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name.name)?;
+        self.keys.iter().try_for_each(|k| write!(f, "[{k}]"))
+    }
+}
+
+impl fmt::Display for EffectDecl {
+    /// Only the clauses that were written, e.g. `writes(deposits[caller]) sends(caller)`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn list<T: fmt::Display>(items: &[T]) -> String {
+            items.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")
+        }
+        let mut clauses = vec![];
+        if !self.writes.is_empty() {
+            clauses.push(format!("writes({})", list(&self.writes)));
+        }
+        if !self.sends.is_empty() {
+            clauses.push(format!("sends({})", list(&self.sends)));
+        }
+        if !self.emits.is_empty() {
+            let names: Vec<_> = self.emits.iter().map(|e| e.name.as_str()).collect();
+            clauses.push(format!("emits({})", names.join(", ")));
+        }
+        if clauses.is_empty() {
+            return f.write_str("no effects");
+        }
+        f.write_str(&clauses.join(" "))
+    }
 }
 
 impl FnDecl {

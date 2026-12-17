@@ -59,5 +59,6 @@ fn parse_and_check(src: &str) -> Result<ast::Contract> {
     let tokens = lexer::lex(src)?;
     let contract = parser::parse(tokens)?;
     check::check(&contract)?;
+    effects::verify(&contract)?;
     Ok(contract)
 }

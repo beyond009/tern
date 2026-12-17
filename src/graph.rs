@@ -99,9 +99,13 @@ fn badges(e: &Entry) -> String {
     b.join(" ")
 }
 
-/// Extra lines under the header: the caller gate and internal functions reached.
+/// Extra lines under the header: the proven declaration, the caller gate and
+/// internal functions reached.
 fn notes(e: &Entry) -> Vec<(String, &'static str)> {
     let mut n = vec![];
+    if let Some(d) = &e.declared {
+        n.push((format!("✓ proven: {d}"), "#15803d"));
+    }
     if let Some(v) = &e.gate {
         n.push((format!("only if caller == {v}"), "#15803d"));
     }
