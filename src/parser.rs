@@ -30,7 +30,7 @@ use crate::error::{Error, Result, Span};
 use crate::lexer::{Tok, Token};
 
 pub fn parse(tokens: Vec<Token>) -> Result<Contract> {
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser { tokens, pos: 0, depth: 0 };
     let contract = p.contract()?;
     p.expect(Tok::Eof)?;
     Ok(contract)
@@ -39,7 +39,14 @@ pub fn parse(tokens: Vec<Token>) -> Result<Contract> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// How many nested expressions and blocks enclose the current token.
+    depth: usize,
 }
+
+/// The deepest nesting of expressions and blocks the parser accepts. The parser
+/// and every later pass recurse over the tree, so without a limit a deeply nested
+/// input would overflow the stack and abort instead of returning an error.
+const MAX_DEPTH: usize = 128;
 
 /// Binary operator precedence: higher binds tighter.
 fn binop(tok: &Tok) -> Option<(BinOp, u8)> {
@@ -96,6 +103,17 @@ impl Parser {
         } else {
             false
         }
+    }
+
+    /// Run `f` one nesting level deeper, failing once the nesting passes `MAX_DEPTH`.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_DEPTH {
+            return Err(Error::new(self.span(), format!("nesting is too deep (limit {MAX_DEPTH})")));
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
     }
 
     fn unexpected(&self, what: &str) -> Error {
@@ -239,6 +257,10 @@ impl Parser {
     }
 
     fn block(&mut self) -> Result<Block> {
+        self.nested(Self::block_inner)
+    }
+
+    fn block_inner(&mut self) -> Result<Block> {
         let start = self.expect(Tok::LBrace)?;
         let mut stmts = Vec::new();
         while *self.peek() != Tok::RBrace {
@@ -329,7 +351,7 @@ impl Parser {
         let then = self.block()?;
         let els = if self.eat(Tok::Else) {
             if *self.peek() == Tok::If {
-                let nested = self.if_stmt()?;
+                let nested = self.nested(Self::if_stmt)?;
                 Some(Block { span: nested.span, stmts: vec![nested] })
             } else {
                 Some(self.block()?)
@@ -341,7 +363,7 @@ impl Parser {
     }
 
     fn expr(&mut self) -> Result<Expr> {
-        self.binary(0)
+        self.nested(|p| p.binary(0))
     }
 
     /// Precedence climbing: parse operators that bind tighter than `min_prec`.
@@ -372,7 +394,7 @@ impl Parser {
             _ => return self.primary(),
         };
         let start = self.bump().span;
-        let expr = self.unary()?;
+        let expr = self.nested(Self::unary)?;
         let span = start.to(expr.span);
         Ok(Expr { kind: ExprKind::Unary { op, expr: Box::new(expr) }, span })
     }
@@ -536,5 +558,52 @@ mod tests {
     fn helpful_errors() {
         let err = parse_src("contract C { fn f() { let x = 1 } }").unwrap_err();
         assert_eq!(err.msg, "expected `;`, found `}`");
+    }
+
+    /// Deep nesting used to overflow the parser's stack and abort the process
+    /// (found while fuzzing); it must be a plain error instead.
+    #[test]
+    fn deep_nesting_is_an_error() {
+        let n = 100_000;
+        let cases = [
+            format!("contract C {{ fn f() {{ return {}x{}; }} }}", "(".repeat(n), ")".repeat(n)),
+            format!("contract C {{ fn f() {{ return {}x; }} }}", "!".repeat(n)),
+            format!("contract C {{ fn f() {{ return u256({}x{}); }} }}", "u256(".repeat(n), ")".repeat(n)),
+            format!("contract C {{ fn f() {{ {}{} }} }}", "if x {".repeat(n), "}".repeat(n)),
+            format!("contract C {{ fn f() {{ if x {{}}{} }} }}", " else if x {}".repeat(n)),
+        ];
+        for src in &cases {
+            let err = parse_src(src).unwrap_err();
+            assert_eq!(err.msg, format!("nesting is too deep (limit {MAX_DEPTH})"));
+        }
+    }
+
+    /// Nesting just under the limit still compiles, and every later pass copes
+    /// with it on a test thread's stack (2 MiB) in a debug build.
+    #[test]
+    fn nesting_under_the_limit_compiles() {
+        let n = MAX_DEPTH - 8;
+        let cases = [
+            format!(
+                "contract C {{ pub fn f(a: u256) -> u256 {{ return {}a{}; }} }}",
+                "(a + ".repeat(n),
+                ")".repeat(n)
+            ),
+            format!("contract C {{ pub fn f() -> bool {{ return {}true; }} }}", "!".repeat(n)),
+            format!("contract C {{ pub fn f(a: u256) {{ {}{} }} }}", "if a > 0 {".repeat(n), "}".repeat(n)),
+            format!(
+                "contract C {{ pub fn f(a: u256) -> u256 {{ if a == 0 {{ return 0; }}{} return 1; }} }}",
+                " else if a == 1 { return 1; }".repeat(n)
+            ),
+        ];
+        for src in &cases {
+            for pipeline in [crate::Pipeline::Direct, crate::Pipeline::Ssa, crate::Pipeline::Optimized] {
+                // The unoptimized pipeline keeps every pending `a` on the EVM stack, so
+                // the parenthesized chain runs into the EVM's own 16-slot reach there.
+                if let Err(e) = crate::compile_with(src, pipeline) {
+                    assert!(e.msg.starts_with("stack too deep"), "{pipeline:?}: {}", e.msg);
+                }
+            }
+        }
     }
 }

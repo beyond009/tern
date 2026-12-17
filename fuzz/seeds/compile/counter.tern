@@ -1,0 +1,17 @@
+// The smallest useful contract: a counter anyone can bump.
+contract Counter {
+    storage count: u256;
+
+    pub fn get() -> u256 {
+        return count;
+    }
+
+    pub fn inc() {
+        count += 1;
+    }
+
+    pub fn add(x: u256) -> u256 {
+        count += x;
+        return count;
+    }
+}

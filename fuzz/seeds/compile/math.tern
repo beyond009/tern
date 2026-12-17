@@ -1,0 +1,62 @@
+// Loops, recursion and checked arithmetic.
+contract Math {
+    // Recursive: every call gets its own frame on the EVM stack.
+    pub fn fib(n: u256) -> u256 {
+        if n < 2 {
+            return n;
+        }
+        return fib(n - 1) + fib(n - 2);
+    }
+
+    pub fn sum_to(n: u256) -> u256 {
+        let total = 0;
+        let i = 1;
+        while i <= n {
+            total += i;
+            i += 1;
+        }
+        return total;
+    }
+
+    // Sum of the odd numbers below `n`, stopping early once past `limit`.
+    pub fn odd_sum(n: u256, limit: u256) -> u256 {
+        let total = 0;
+        let i = 0;
+        while true {
+            i += 1;
+            if i >= n {
+                break;
+            }
+            if i % 2 == 0 {
+                continue;
+            }
+            total += i;
+            if total > limit {
+                break;
+            }
+        }
+        return total;
+    }
+
+    pub fn pow(base: u256, exp: u256) -> u256 {
+        let result = 1;
+        while exp > 0 {
+            if exp & 1 == 1 {
+                result *= base;
+            }
+            exp = exp >> 1;
+            if exp > 0 {
+                base *= base;
+            }
+        }
+        return result;
+    }
+
+    pub fn div(a: u256, b: u256) -> u256 {
+        return a / b;
+    }
+
+    pub fn sub(a: u256, b: u256) -> u256 {
+        return a - b;
+    }
+}

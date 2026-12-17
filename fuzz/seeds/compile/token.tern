@@ -1,0 +1,53 @@
+// A minimal ERC-20. Storage layout and events match the Solidity equivalent,
+// so wallets, indexers and explorers can read it.
+contract Token {
+    event Transfer(indexed from: address, indexed to: address, amount: u256);
+    event Approval(indexed owner: address, indexed spender: address, amount: u256);
+
+    storage total_supply: u256;                                       // slot 0
+    storage balances: mapping(address => u256);                      // slot 1
+    storage allowances: mapping(address => mapping(address => u256)); // slot 2
+
+    init(supply: u256) {
+        total_supply = supply;
+        balances[caller()] = supply;
+        emit Transfer(address(0), caller(), supply);
+    }
+
+    pub view fn totalSupply() -> u256 {
+        return total_supply;
+    }
+
+    pub view fn balanceOf(owner: address) -> u256 {
+        return balances[owner];
+    }
+
+    pub view fn allowance(owner: address, spender: address) -> u256 {
+        return allowances[owner][spender];
+    }
+
+    pub fn transfer(to: address, amount: u256) -> bool {
+        move(caller(), to, amount);
+        return true;
+    }
+
+    pub fn approve(spender: address, amount: u256) -> bool {
+        allowances[caller()][spender] = amount;
+        emit Approval(caller(), spender, amount);
+        return true;
+    }
+
+    pub fn transferFrom(from: address, to: address, amount: u256) -> bool {
+        // Checked subtraction: spending more than allowed reverts with Panic(0x11).
+        allowances[from][caller()] -= amount;
+        move(from, to, amount);
+        return true;
+    }
+
+    fn move(from: address, to: address, amount: u256) {
+        require(to != address(0));
+        balances[from] -= amount;
+        balances[to] += amount;
+        emit Transfer(from, to, amount);
+    }
+}
