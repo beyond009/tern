@@ -1,8 +1,6 @@
 //! End-to-end tests: compile Tern, deploy with revm, call through the ABI.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use revm::primitives::U256;
 
 #[test]
@@ -22,7 +20,7 @@ fn runtime_code_is_what_init_returns() {
     let mut chain = Chain::new();
     let src = example("counter");
     let c = chain.deploy(&src);
-    assert_eq!(chain.code(c), tern::compile(&src).unwrap().runtime);
+    assert_eq!(chain.code(c), compile(&src).unwrap().runtime);
 }
 
 #[test]
@@ -200,20 +198,43 @@ fn shadowing_and_scopes() {
 
 #[test]
 fn stack_too_deep() {
-    let params: Vec<String> = (0..17).map(|i| format!("a{i}: u256")).collect();
-    let src = format!("contract C {{ pub fn f({}) -> u256 {{ return a0; }} }}", params.join(", "));
-    let Err(err) = tern::compile(&src) else { panic!("expected stack too deep") };
+    let params = |n: usize| (0..n).map(|i| format!("a{i}: u256")).collect::<Vec<_>>().join(", ");
+    // 17 parameters, all used: a0 is 18 slots down (return label + 17 params).
+    let sum: Vec<String> = (0..17).map(|i| format!("a{i}")).collect();
+    let src = format!("contract C {{ pub fn f({}) -> u256 {{ return {}; }} }}", params(17), sum.join(" + "));
+    let Err(err) = compile(&src) else { panic!("expected stack too deep") };
     assert!(err.msg.starts_with("stack too deep"), "{}", err.msg);
-    assert_eq!(&src[err.span.start..err.span.end], "a0");
+    let blamed = &src[err.span.start..err.span.end];
+    match PIPELINE {
+        // The direct generator blames the variable, the SSA one the instruction that needs it.
+        tern::Pipeline::Direct => assert_eq!(blamed, "a0"),
+        tern::Pipeline::Ssa => assert_eq!(blamed, "a0 + a1"),
+    }
 
     // 15 parameters is fine: a0 is 16 slots down (return label + 15 params).
-    let params: Vec<String> = (0..15).map(|i| format!("a{i}: u256")).collect();
-    let src = format!("contract C {{ pub fn f({}) -> u256 {{ return a0 + a14; }} }}", params.join(", "));
+    let src = format!("contract C {{ pub fn f({}) -> u256 {{ return a0 + a14; }} }}", params(15));
     let mut chain = Chain::new();
     let c = chain.deploy(&src);
     let args: Vec<U256> = (1..=15).map(u).collect();
     let sig = format!("f({})", vec!["uint256"; 15].join(","));
     assert_eq!(chain.call(c, &sig, &args).word(), u(16));
+}
+
+/// The SSA backend pops what is dead first, so 17 parameters work if the deep ones are unused.
+#[test]
+fn unused_parameters_do_not_count() {
+    let params: Vec<String> = (0..17).map(|i| format!("a{i}: u256")).collect();
+    let src = format!("contract C {{ pub fn f({}) -> u256 {{ return a0; }} }}", params.join(", "));
+    match PIPELINE {
+        tern::Pipeline::Direct => assert!(compile(&src).is_err()),
+        tern::Pipeline::Ssa => {
+            let mut chain = Chain::new();
+            let c = chain.deploy(&src);
+            let args: Vec<U256> = (1..=17).map(u).collect();
+            let sig = format!("f({})", vec!["uint256"; 17].join(","));
+            assert_eq!(chain.call(c, &sig, &args).word(), u(1));
+        }
+    }
 }
 
 #[test]

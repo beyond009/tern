@@ -2,7 +2,7 @@
 
 A small, readable compiler from a Rust-flavoured smart-contract language to EVM bytecode, written in Rust.
 
-Tern is a learning project. The goal is a compiler whose every stage fits in your head: about 3,000 lines including unit tests,
+Tern is a learning project. The goal is a compiler whose every stage fits in your head: about 5,000 lines including unit tests,
 no dependencies beyond a Keccak hasher, and an end-to-end test suite that deploys the output on
 [revm](https://github.com/bluealloy/revm).
 
@@ -42,7 +42,9 @@ layout as its Solidity equivalent.
 cargo run -- examples/counter.tern            # deployment bytecode (hex)
 cargo run -- examples/counter.tern --asm      # runtime assembly with labels and offsets
 cargo run -- examples/counter.tern --abi      # selectors
-cargo test                                    # unit tests + revm end-to-end tests
+cargo run -- examples/math.tern --ir          # SSA form of every function
+cargo run -- examples/counter.tern --ssa      # compile function bodies through the SSA IR
+cargo test                                    # unit tests + revm end-to-end tests, on both pipelines
 ```
 
 `--asm` output looks like this:
@@ -102,6 +104,35 @@ source ─▶ lexer ─▶ parser ─▶ checker ─▶ codegen ─▶ assembler
 | Codegen | `src/codegen.rs` | AST to EVM instructions, tracking the stack height at compile time |
 | Assembler | `src/asm.rs` | Resolves labels in two passes; prints listings |
 
+With `--ssa`, function bodies take a second route (milestone 3). The dispatcher, ABI wrappers and init
+code are shared.
+
+```
+checker ─▶ lower ─▶ SSA IR ─▶ schedule ─▶ assembler
+           Braun et al.   liveness, stack layouts
+```
+
+| Stage | File | What it does |
+|---|---|---|
+| IR | `src/ir.rs` | Basic blocks, φ-nodes, EVM-like operations; printer and verifier (dominance, φ arity) |
+| Lowering | `src/lower.rs` | AST to SSA on the fly ([Braun et al. 2013](https://doi.org/10.1007/978-3-642-37051-9_6)), checks become branches |
+| Scheduler | `src/schedule.rs` | SSA to EVM: a stack model per block, shuffles at block edges turn φs into stack moves |
+
+`tern --ir` prints the SSA form. `sum_to` from `examples/math.tern`:
+
+```text
+b1:  ; preds b0 b6
+    v4 = phi [b0: 0x1], [b6: v11]      ; i
+    v8 = phi [b0: 0x0], [b6: v9]       ; total
+    v6 = gt v4, v1
+    v7 = iszero v6
+    branch v7, b2, b3
+b2:  ; preds b1
+    v9 = add v8, v4
+    v10 = lt v9, v8                    ; checked arithmetic is an explicit branch
+    branch v10, b4, b5
+```
+
 ### Locals live on the EVM stack
 
 Like solc's legacy pipeline, codegen gives every local variable a fixed stack position and tracks the
@@ -142,6 +173,13 @@ Tern is built in milestones, so each stage can be compared against the previous 
   `view`, conversions, ETH transfers. Enough for a standard ERC-20.
 - [ ] **M3: an SSA IR.** Lower to basic blocks with φ-nodes, then add constant propagation (SCCP), dead-code
   elimination, CSE, small-loop unrolling, and a real stack scheduler in place of fixed variable slots.
+  - [x] **M3a: SSA construction and a naive backend.** `--ssa` passes the whole end-to-end suite. It is
+    slower than M1 so far (`sum_to(100)`: 25,363 gas vs 14,218): every block edge copies the live values
+    and every last use is still a `DUP`. The optimizations below are what should close that gap.
+  - [ ] **M3b: SCCP and DCE.** Fold `while true` and checks on constants.
+  - [ ] **M3c: CSE.**
+  - [ ] **M3d: a real stack scheduler.** Consume operands at their last use; shuffle with the fewest moves.
+  - [ ] **M3e: small-loop unrolling.**
 - [ ] **M4: measure.** Differential tests against solc and Solar with revm, and a run of
   [evm-compiler-bench](https://github.com/banteg/evm-compiler-bench)-style gas and size comparisons.
 

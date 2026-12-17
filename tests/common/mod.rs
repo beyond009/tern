@@ -101,7 +101,7 @@ impl Chain {
         value: U256,
         args: &[U256],
     ) -> Result<Address, ExecutionResult> {
-        let compiled = tern::compile(src).unwrap_or_else(|e| panic!("{}", e.render("test.tern", src)));
+        let compiled = compile(src).unwrap_or_else(|e| panic!("{}", e.render("test.tern", src)));
         let mut data = compiled.initcode;
         for a in args {
             data.extend_from_slice(&a.to_be_bytes::<32>());
@@ -166,6 +166,13 @@ impl Chain {
             ExecutionResult::Halt { reason, .. } => Outcome::Halt(format!("{reason:?}")),
         }
     }
+}
+
+pub use crate::PIPELINE;
+
+/// Compile with the pipeline of the test binary.
+pub fn compile(src: &str) -> tern::Result<tern::Compiled> {
+    tern::compile_with(src, PIPELINE)
 }
 
 pub fn u(v: u64) -> U256 {

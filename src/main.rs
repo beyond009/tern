@@ -3,13 +3,15 @@ use std::process::ExitCode;
 use tern::abi::hex;
 
 const USAGE: &str = "\
-usage: tern <file.tern> [--runtime] [--asm] [--init-asm] [--abi]
+usage: tern <file.tern> [--ssa] [--runtime] [--asm] [--init-asm] [--abi] [--ir]
 
   (default)    print deployment bytecode (init code + runtime) as hex
+  --ssa        compile function bodies through the SSA IR (milestone 3)
   --runtime    print runtime bytecode instead
   --asm        print runtime assembly
   --init-asm   print init (deployment) assembly
-  --abi        print function selectors and signatures";
+  --abi        print function selectors and signatures
+  --ir         print the SSA IR of every function";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -18,10 +20,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let flag = |f: &str| args.iter().any(|a| a == f);
-    if let Some(bad) = args
-        .iter()
-        .find(|a| a.starts_with("--") && !["--runtime", "--asm", "--init-asm", "--abi"].contains(&a.as_str()))
-    {
+    if let Some(bad) = args.iter().find(|a| {
+        a.starts_with("--")
+            && !["--ssa", "--runtime", "--asm", "--init-asm", "--abi", "--ir"].contains(&a.as_str())
+    }) {
         eprintln!("unknown flag `{bad}`\n\n{USAGE}");
         return ExitCode::FAILURE;
     }
@@ -33,7 +35,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let out = match tern::compile(&src) {
+    if flag("--ir") {
+        match tern::ir(&src) {
+            Ok(fns) => fns.iter().for_each(|f| println!("{f}")),
+            Err(e) => {
+                eprint!("{}", e.render(path, &src));
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    let pipeline = if flag("--ssa") { tern::Pipeline::Ssa } else { tern::Pipeline::Direct };
+    let out = match tern::compile_with(&src, pipeline) {
         Ok(out) => out,
         Err(e) => {
             eprint!("{}", e.render(path, &src));

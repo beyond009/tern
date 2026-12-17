@@ -50,6 +50,8 @@ use crate::asm::{Asm, Item, Label, op};
 use crate::ast::*;
 use crate::check::stmt_diverges;
 use crate::error::{Error, Result, Span};
+use crate::lower;
+use crate::schedule;
 use crate::u256;
 
 /// Solidity's `Panic(uint256)` codes.
@@ -59,6 +61,17 @@ const PANIC_SELECTOR: u64 = 0x4e48_7b71;
 
 /// Start of the memory region for event data and constructor arguments.
 const DATA_START: u64 = 0x80;
+
+/// How function bodies are compiled. Everything around them (the dispatcher, ABI
+/// wrappers, init code and shared stubs) is the same for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pipeline {
+    /// Milestone 1: AST straight to EVM, with locals in fixed stack slots.
+    #[default]
+    Direct,
+    /// Milestone 3: AST to SSA ([`crate::lower`]), then [`crate::schedule`].
+    Ssa,
+}
 
 pub struct AbiEntry {
     pub signature: String,
@@ -76,17 +89,17 @@ pub struct Compiled {
     pub abi: Vec<AbiEntry>,
 }
 
-pub fn generate(c: &Contract) -> Result<Compiled> {
+pub fn generate(c: &Contract, pipeline: Pipeline) -> Result<Compiled> {
     let public: Vec<&FnDecl> = c.fns.iter().filter(|f| f.public).collect();
 
-    let mut rt = Gen::new(c);
+    let mut rt = Gen::new(c, pipeline);
     rt.dispatcher(&public)?;
     rt.functions(public.iter().map(|f| f.name.name.as_str()).collect())?;
     rt.helpers();
     let runtime_asm = rt.asm;
     let runtime = runtime_asm.assemble();
 
-    let mut init = Gen::new(c);
+    let mut init = Gen::new(c, pipeline);
     init.init_entry(runtime.len())?;
     init.functions(c.init.iter().map(|f| f.name.name.as_str()).collect())?;
     init.helpers();
@@ -115,6 +128,7 @@ struct Loop {
 }
 
 struct Gen<'a> {
+    pipeline: Pipeline,
     asm: Asm,
     storage: HashMap<&'a str, u64>,
     events: HashMap<&'a str, &'a EventDecl>,
@@ -131,7 +145,7 @@ struct Gen<'a> {
 }
 
 impl<'a> Gen<'a> {
-    fn new(c: &'a Contract) -> Self {
+    fn new(c: &'a Contract, pipeline: Pipeline) -> Self {
         let mut asm = Asm::default();
         let mut fns = HashMap::new();
         let mut fn_labels = HashMap::new();
@@ -143,6 +157,7 @@ impl<'a> Gen<'a> {
         let init_end = asm.new_label("init_end");
         let events = c.events.iter().map(|e| (e.name.name.as_str(), e)).collect();
         Gen {
+            pipeline,
             asm,
             storage,
             events,
@@ -414,6 +429,15 @@ impl<'a> Gen<'a> {
     }
 
     fn function(&mut self, f: &'a FnDecl) -> Result<()> {
+        if self.pipeline == Pipeline::Ssa {
+            let ctx = lower::Ctx {
+                storage: self.storage.clone(),
+                events: self.events.clone(),
+                fns: self.fns.clone(),
+            };
+            let ir = lower::lower_fn(&ctx, f)?;
+            return schedule::emit_function(self, &ir);
+        }
         self.label(self.fn_labels[f.name.name.as_str()]);
         // Frame on entry: [ret, arg0, .., argN].
         self.height = 1 + f.params.len();
@@ -857,6 +881,24 @@ impl<'a> Gen<'a> {
             }
             BinOp::And | BinOp::Or => unreachable!("short-circuit operators are handled in expr"),
         }
+    }
+}
+
+impl schedule::Target for Gen<'_> {
+    fn asm(&mut self) -> &mut Asm {
+        &mut self.asm
+    }
+
+    fn fn_label(&self, name: &str) -> Label {
+        self.fn_labels[name]
+    }
+
+    fn revert_label(&mut self) -> Label {
+        Gen::revert_label(self)
+    }
+
+    fn panic_label(&mut self, code: u8) -> Label {
+        Gen::panic_label(self, code)
     }
 }
 

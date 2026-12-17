@@ -1,8 +1,6 @@
 //! End-to-end tests for M2: mappings, events, constructor arguments, payable, ETH transfers.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use revm::primitives::{Address, U256};
 
 fn ether(n: u64) -> U256 {
