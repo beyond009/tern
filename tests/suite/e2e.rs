@@ -208,7 +208,7 @@ fn stack_too_deep() {
     match PIPELINE {
         // The direct generator blames the variable, the SSA one the instruction that needs it.
         tern::Pipeline::Direct => assert_eq!(blamed, "a0"),
-        tern::Pipeline::Ssa => assert_eq!(blamed, "a0 + a1"),
+        tern::Pipeline::Ssa | tern::Pipeline::Optimized => assert_eq!(blamed, "a0 + a1"),
     }
 
     // 15 parameters is fine: a0 is 16 slots down (return label + 15 params).
@@ -227,7 +227,7 @@ fn unused_parameters_do_not_count() {
     let src = format!("contract C {{ pub fn f({}) -> u256 {{ return a0; }} }}", params.join(", "));
     match PIPELINE {
         tern::Pipeline::Direct => assert!(compile(&src).is_err()),
-        tern::Pipeline::Ssa => {
+        tern::Pipeline::Ssa | tern::Pipeline::Optimized => {
             let mut chain = Chain::new();
             let c = chain.deploy(&src);
             let args: Vec<U256> = (1..=17).map(u).collect();
@@ -250,4 +250,33 @@ fn deep_recursion_runs_out_of_stack() {
     assert_eq!(chain.call(c, "depth(uint256)", &[u(100)]).word(), u(100));
     // Each frame uses a few stack slots; the EVM stack holds 1024.
     assert!(matches!(chain.call(c, "depth(uint256)", &[u(1000)]), Outcome::Halt(_)));
+}
+
+/// Checks on constant operands are decided at compile time by the optimizer, and
+/// must still panic when the constants overflow.
+#[test]
+fn constant_operands_keep_their_checks() {
+    let mut chain = Chain::new();
+    let src = "contract C {
+        pub fn ovf() -> u256 { let a = 1 << 255; return a * 2; }
+        pub fn under() -> u256 { let a = 1; return a - 2; }
+        pub fn div0() -> u256 { let z = 0; return 7 / z; }
+        pub fn fine() -> u256 { let a = 6; return a / 2 + a % 4; }
+        pub fn spin(n: u256) -> u256 {
+            let i = 0;
+            let x = 1;
+            while true {
+                if x != 1 { x = 2; }
+                i += x;
+                if i >= n { break; }
+            }
+            return i * x;
+        }
+    }";
+    let c = chain.deploy(src);
+    assert!(chain.call(c, "ovf()", &[]).is_panic(0x11));
+    assert!(chain.call(c, "under()", &[]).is_panic(0x11));
+    assert!(chain.call(c, "div0()", &[]).is_panic(0x12));
+    assert_eq!(chain.call(c, "fine()", &[]).word(), u(5));
+    assert_eq!(chain.call(c, "spin(uint256)", &[u(10)]).word(), u(10));
 }

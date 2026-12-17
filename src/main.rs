@@ -3,15 +3,16 @@ use std::process::ExitCode;
 use tern::abi::hex;
 
 const USAGE: &str = "\
-usage: tern <file.tern> [--ssa] [--runtime] [--asm] [--init-asm] [--abi] [--ir]
+usage: tern <file.tern> [--ssa | --opt] [--runtime] [--asm] [--init-asm] [--abi] [--ir]
 
   (default)    print deployment bytecode (init code + runtime) as hex
   --ssa        compile function bodies through the SSA IR (milestone 3)
+  --opt        like --ssa, and optimize the IR (SCCP, DCE, CFG clean-up)
   --runtime    print runtime bytecode instead
   --asm        print runtime assembly
   --init-asm   print init (deployment) assembly
   --abi        print function selectors and signatures
-  --ir         print the SSA IR of every function";
+  --ir         print the SSA IR of every function (optimized with --opt)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -22,7 +23,7 @@ fn main() -> ExitCode {
     let flag = |f: &str| args.iter().any(|a| a == f);
     if let Some(bad) = args.iter().find(|a| {
         a.starts_with("--")
-            && !["--ssa", "--runtime", "--asm", "--init-asm", "--abi", "--ir"].contains(&a.as_str())
+            && !["--ssa", "--opt", "--runtime", "--asm", "--init-asm", "--abi", "--ir"].contains(&a.as_str())
     }) {
         eprintln!("unknown flag `{bad}`\n\n{USAGE}");
         return ExitCode::FAILURE;
@@ -36,7 +37,7 @@ fn main() -> ExitCode {
         }
     };
     if flag("--ir") {
-        match tern::ir(&src) {
+        match if flag("--opt") { tern::ir_optimized(&src) } else { tern::ir(&src) } {
             Ok(fns) => fns.iter().for_each(|f| println!("{f}")),
             Err(e) => {
                 eprint!("{}", e.render(path, &src));
@@ -45,7 +46,13 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let pipeline = if flag("--ssa") { tern::Pipeline::Ssa } else { tern::Pipeline::Direct };
+    let pipeline = if flag("--opt") {
+        tern::Pipeline::Optimized
+    } else if flag("--ssa") {
+        tern::Pipeline::Ssa
+    } else {
+        tern::Pipeline::Direct
+    };
     let out = match tern::compile_with(&src, pipeline) {
         Ok(out) => out,
         Err(e) => {

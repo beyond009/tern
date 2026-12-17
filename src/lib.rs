@@ -4,6 +4,7 @@
 //!
 //! With [`Pipeline::Ssa`], function bodies go through [`lower`] (AST to the SSA
 //! [`ir`]) and [`schedule`] (SSA to EVM) instead of the direct code generator.
+//! [`Pipeline::Optimized`] also runs [`opt`] on the IR.
 
 pub mod abi;
 pub mod asm;
@@ -14,6 +15,7 @@ pub mod error;
 pub mod ir;
 pub mod lexer;
 pub mod lower;
+pub mod opt;
 pub mod parser;
 pub mod schedule;
 pub mod u256;
@@ -34,6 +36,15 @@ pub fn compile_with(src: &str, pipeline: Pipeline) -> Result<Compiled> {
 /// The SSA form of every function, as `tern --ir` prints it.
 pub fn ir(src: &str) -> Result<Vec<ir::Function>> {
     lower::lower_all(&parse_and_check(src)?)
+}
+
+/// The SSA form of every function after [`opt::optimize`], as `tern --ir --opt` prints it.
+pub fn ir_optimized(src: &str) -> Result<Vec<ir::Function>> {
+    let mut fns = ir(src)?;
+    for f in &mut fns {
+        opt::optimize(f)?;
+    }
+    Ok(fns)
 }
 
 fn parse_and_check(src: &str) -> Result<ast::Contract> {

@@ -44,7 +44,9 @@ cargo run -- examples/counter.tern --asm      # runtime assembly with labels and
 cargo run -- examples/counter.tern --abi      # selectors
 cargo run -- examples/math.tern --ir          # SSA form of every function
 cargo run -- examples/counter.tern --ssa      # compile function bodies through the SSA IR
-cargo test                                    # unit tests + revm end-to-end tests, on both pipelines
+cargo run -- examples/math.tern --ir --opt    # the SSA form after SCCP, DCE and CFG clean-up
+cargo run -- examples/counter.tern --opt      # compile through the optimized SSA IR
+cargo test                                    # unit tests + revm end-to-end tests, on all three pipelines
 ```
 
 `--asm` output looks like this:
@@ -108,14 +110,15 @@ With `--ssa`, function bodies take a second route (milestone 3). The dispatcher,
 code are shared.
 
 ```
-checker ─▶ lower ─▶ SSA IR ─▶ schedule ─▶ assembler
-           Braun et al.   liveness, stack layouts
+checker ─▶ lower ─▶ SSA IR ─▶ opt (--opt only) ─▶ schedule ─▶ assembler
+           Braun et al.        SCCP, DCE, CFG      liveness, stack layouts
 ```
 
 | Stage | File | What it does |
 |---|---|---|
 | IR | `src/ir.rs` | Basic blocks, φ-nodes, EVM-like operations; printer and verifier (dominance, φ arity) |
 | Lowering | `src/lower.rs` | AST to SSA on the fly ([Braun et al. 2013](https://doi.org/10.1007/978-3-642-37051-9_6)), checks become branches |
+| Optimizer | `src/opt.rs` | Sparse conditional constant propagation, mark-and-sweep DCE, empty-block and jump clean-up |
 | Scheduler | `src/schedule.rs` | SSA to EVM: a stack model per block, shuffles at block edges turn φs into stack moves |
 
 `tern --ir` prints the SSA form. `sum_to` from `examples/math.tern`:
@@ -176,7 +179,10 @@ Tern is built in milestones, so each stage can be compared against the previous 
   - [x] **M3a: SSA construction and a naive backend.** `--ssa` passes the whole end-to-end suite. It is
     slower than M1 so far (`sum_to(100)`: 25,363 gas vs 14,218): every block edge copies the live values
     and every last use is still a `DUP`. The optimizations below are what should close that gap.
-  - [ ] **M3b: SCCP and DCE.** Fold `while true` and checks on constants.
+  - [x] **M3b: SCCP and DCE.** `--opt` folds `while true`, checks on constant operands and mapping slots
+    with constant keys, removes dead code and empty blocks. It wins back part of M3a's loss
+    (`sum_to(100)`: 22,063 gas; `math` runtime: 960 bytes), but stays behind M1 until the scheduler
+    improves: most of the remaining cost is stack traffic, not instructions.
   - [ ] **M3c: CSE.**
   - [ ] **M3d: a real stack scheduler.** Consume operands at their last use; shuffle with the fewest moves.
   - [ ] **M3e: small-loop unrolling.**

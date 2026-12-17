@@ -341,6 +341,42 @@ impl Function {
         b.term_span = span;
     }
 
+    /// Remove one edge `p -> s` from `s`'s side: its predecessor entry and the φ
+    /// operands that came along it. The caller updates `p`'s terminator.
+    pub fn remove_edge(&mut self, p: BlockId, s: BlockId) {
+        let block = &mut self.blocks[s.index()];
+        let at = block.preds.iter().position(|&q| q == p).expect("no such edge");
+        block.preds.remove(at);
+        for phi in block.phis.clone() {
+            let InstKind::Phi(args) = &mut self.insts[phi.index()].kind else { unreachable!() };
+            let at = args.iter().position(|&(q, _)| q == p).expect("a phi has a value for every edge");
+            args.remove(at);
+        }
+    }
+
+    /// Replace every use of `from`, in instructions and terminators, by `to`.
+    pub fn replace_uses(&mut self, from: ValueId, to: ValueId) {
+        for inst in &mut self.insts {
+            for o in inst.kind.operands_mut() {
+                if *o == from {
+                    *o = to;
+                }
+            }
+        }
+        for b in &mut self.blocks {
+            if let Some(o) = b.term.as_mut().and_then(|t| t.operand_mut())
+                && *o == from
+            {
+                *o = to;
+            }
+        }
+    }
+
+    /// Empty a block that nothing reaches any more.
+    pub fn clear_block(&mut self, b: BlockId) {
+        self.blocks[b.index()] = Block::default();
+    }
+
     /// Whether a block is live, that is, reachable from the entry block.
     pub fn is_live(&self, b: BlockId) -> bool {
         b == BlockId::ENTRY || !self.blocks[b.index()].preds.is_empty()

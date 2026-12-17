@@ -51,6 +51,7 @@ use crate::ast::*;
 use crate::check::stmt_diverges;
 use crate::error::{Error, Result, Span};
 use crate::lower;
+use crate::opt;
 use crate::schedule;
 use crate::u256;
 
@@ -71,6 +72,8 @@ pub enum Pipeline {
     Direct,
     /// Milestone 3: AST to SSA ([`crate::lower`]), then [`crate::schedule`].
     Ssa,
+    /// Like `Ssa`, with the IR optimized by [`crate::opt`] in between.
+    Optimized,
 }
 
 pub struct AbiEntry {
@@ -429,13 +432,16 @@ impl<'a> Gen<'a> {
     }
 
     fn function(&mut self, f: &'a FnDecl) -> Result<()> {
-        if self.pipeline == Pipeline::Ssa {
+        if self.pipeline != Pipeline::Direct {
             let ctx = lower::Ctx {
                 storage: self.storage.clone(),
                 events: self.events.clone(),
                 fns: self.fns.clone(),
             };
-            let ir = lower::lower_fn(&ctx, f)?;
+            let mut ir = lower::lower_fn(&ctx, f)?;
+            if self.pipeline == Pipeline::Optimized {
+                opt::optimize(&mut ir)?;
+            }
             return schedule::emit_function(self, &ir);
         }
         self.label(self.fn_labels[f.name.name.as_str()]);
