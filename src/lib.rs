@@ -11,7 +11,9 @@ pub mod asm;
 pub mod ast;
 pub mod check;
 pub mod codegen;
+pub mod effects;
 pub mod error;
+pub mod graph;
 pub mod ir;
 pub mod lexer;
 pub mod lower;
@@ -45,6 +47,12 @@ pub fn ir_optimized(src: &str) -> Result<Vec<ir::Function>> {
         opt::optimize(f)?;
     }
     Ok(fns)
+}
+
+/// An SVG diagram of what each entry point may read, write, emit and send, as
+/// `tern --graph` prints it. See [`effects`] for what the lines guarantee.
+pub fn graph(src: &str) -> Result<String> {
+    Ok(graph::render(&effects::summarize(&parse_and_check(src)?)))
 }
 
 fn parse_and_check(src: &str) -> Result<ast::Contract> {

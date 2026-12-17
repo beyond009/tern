@@ -1,4 +1,4 @@
-//! Any source text, through every pipeline: the compiler may reject it with an
+//! Any source text, through every pipeline and `--graph`: the compiler may reject it with an
 //! `Err`, but it must never panic, overflow the stack or hang.
 
 #![no_main]
@@ -11,4 +11,5 @@ fuzz_target!(|data: &[u8]| {
     for pipeline in [Pipeline::Direct, Pipeline::Ssa, Pipeline::Optimized] {
         let _ = tern::compile_with(src, pipeline);
     }
+    let _ = tern::graph(src);
 });

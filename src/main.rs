@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use tern::abi::hex;
 
 const USAGE: &str = "\
-usage: tern <file.tern> [--ssa | --opt] [--runtime] [--asm] [--init-asm] [--abi] [--ir]
+usage: tern <file.tern> [--ssa | --opt] [--runtime] [--asm] [--init-asm] [--abi] [--ir] [--graph]
 
   (default)    print deployment bytecode (init code + runtime) as hex
   --ssa        compile function bodies through the SSA IR (milestone 3)
@@ -12,7 +12,8 @@ usage: tern <file.tern> [--ssa | --opt] [--runtime] [--asm] [--init-asm] [--abi]
   --asm        print runtime assembly
   --init-asm   print init (deployment) assembly
   --abi        print function selectors and signatures
-  --ir         print the SSA IR of every function (optimized with --opt)";
+  --ir         print the SSA IR of every function (optimized with --opt)
+  --graph      print an SVG of what each entry point may read, write, emit and send";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,7 +24,8 @@ fn main() -> ExitCode {
     let flag = |f: &str| args.iter().any(|a| a == f);
     if let Some(bad) = args.iter().find(|a| {
         a.starts_with("--")
-            && !["--ssa", "--opt", "--runtime", "--asm", "--init-asm", "--abi", "--ir"].contains(&a.as_str())
+            && !["--ssa", "--opt", "--runtime", "--asm", "--init-asm", "--abi", "--ir", "--graph"]
+                .contains(&a.as_str())
     }) {
         eprintln!("unknown flag `{bad}`\n\n{USAGE}");
         return ExitCode::FAILURE;
@@ -36,6 +38,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if flag("--graph") {
+        match tern::graph(&src) {
+            Ok(svg) => print!("{svg}"),
+            Err(e) => {
+                eprint!("{}", e.render(path, &src));
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     if flag("--ir") {
         match if flag("--opt") { tern::ir_optimized(&src) } else { tern::ir(&src) } {
             Ok(fns) => fns.iter().for_each(|f| println!("{f}")),
