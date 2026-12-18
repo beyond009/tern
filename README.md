@@ -117,7 +117,17 @@ function's effects from the IR handed to the backend and fails the build if any 
 source, so a lowering or optimizer bug cannot silently break a proven declaration. The check works from the IR
 alone: it recognizes variables by slot, mapping entries by following `mapslot` chains, and events by their
 `topic0` hash. Where SCCP hashed a mapping slot at compile time, it leaves a hint, which the check believes
-only after hashing it again. The direct pipeline has no IR and is not validated.
+only after hashing it again.
+
+Last, on every pipeline, the compiler checks the bytecode itself, so the stack scheduler and the direct code
+generator are covered too. `src/validate_evm.rs` is an abstract interpreter over the assembled runtime and init
+code that uses nothing from the compiler but the bytes: it follows every path from the dispatcher, learns which
+function a path belongs to from the `selector == s` branch it took, recognizes internal calls by the calling
+convention and checks each callee as a frame of its own, and traces each `SSTORE`, `LOG` and `CALL` back to a
+variable and keys, an event, or a recipient. An effect the source function cannot have, or code it cannot
+explain (a computed jump, an unknown opcode, a store to an untraceable slot), fails the build. Its tests mutate
+compiled bytecode (a `CALLER` turned into `ADDRESS`, two selectors swapped in the dispatcher, a wrong event
+topic, a wrong slot) and expect each to be caught.
 
 `tern --graph` draws the same analysis as an SVG: each entry point with what it may write, send, emit and
 read, and its proven declaration. A missing line means the effect cannot happen.

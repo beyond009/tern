@@ -38,7 +38,7 @@ pub fn validate(c: &Contract, fns: &[Function]) -> Result<()> {
         let mut w = Walk { v: &v, seen: HashSet::new(), site: None, found: vec![] };
         w.function(f, vec![false; f.params.len()])?;
         for (effect, span) in w.found {
-            if !allowed(&effect, &source) {
+            if !allowed(&effect.kind, &source) {
                 let msg = format!("the IR of `{}` may {}, which its source cannot", f.name, effect.text);
                 return Err(internal(span, msg));
             }
@@ -51,10 +51,24 @@ fn internal(span: Span, msg: String) -> Error {
     Error::new(span, format!("internal compiler error: translation validation failed: {msg}"))
 }
 
-enum EffectKind {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum EffectKind {
     Write(String, Vec<Key>),
     Send(Key),
     Emit(String),
+}
+
+impl EffectKind {
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            EffectKind::Write(var, keys) => {
+                let keys: String = keys.iter().map(|k| format!("[{k}]")).collect();
+                format!("write `{var}{keys}`")
+            }
+            EffectKind::Send(to) => format!("send ETH to `{to}`"),
+            EffectKind::Emit(ev) => format!("emit `{ev}`"),
+        }
+    }
 }
 
 struct Effect {
@@ -63,8 +77,8 @@ struct Effect {
     text: String,
 }
 
-fn allowed(e: &Effect, source: &Effects) -> bool {
-    match &e.kind {
+pub(crate) fn allowed(kind: &EffectKind, source: &Effects) -> bool {
+    match kind {
         EffectKind::Write(var, keys) => {
             source.writes.get(var).is_some_and(|ps| ps.iter().any(|p| covers(p, keys)))
         }
@@ -73,19 +87,29 @@ fn allowed(e: &Effect, source: &Effects) -> bool {
     }
 }
 
-/// Facts about the contract, computed from the AST independently of lowering.
 struct Validator<'a> {
     fns: HashMap<&'a str, &'a Function>,
-    /// Storage slot -> name and number of mapping keys.
-    storage: Vec<(&'a str, usize)>,
-    /// `keccak256(signature)` -> event name.
-    events: HashMap<U256, &'a str>,
+    facts: Facts<'a>,
 }
 
 impl<'a> Validator<'a> {
     fn new(c: &'a Contract, fns: &'a [Function]) -> Self {
-        Validator {
-            fns: fns.iter().map(|f| (f.name.as_str(), f)).collect(),
+        Validator { fns: fns.iter().map(|f| (f.name.as_str(), f)).collect(), facts: Facts::new(c) }
+    }
+}
+
+/// Facts about the contract, computed from the AST independently of code
+/// generation. Shared with [`crate::validate_evm`].
+pub(crate) struct Facts<'a> {
+    /// Storage slot -> name and number of mapping keys.
+    pub storage: Vec<(&'a str, usize)>,
+    /// `keccak256(signature)` -> event name.
+    pub events: HashMap<U256, &'a str>,
+}
+
+impl<'a> Facts<'a> {
+    pub fn new(c: &'a Contract) -> Self {
+        Facts {
             storage: c
                 .storage
                 .iter()
@@ -107,7 +131,7 @@ impl<'a> Validator<'a> {
 
     /// The variable and keys a constant slot stands for: a declared slot number,
     /// or a hint whose hash checks out, applied to such a slot.
-    fn const_slot(&self, c: &U256, hints: &[SlotHint], depth: usize) -> Option<(usize, Vec<Key>)> {
+    pub fn const_slot(&self, c: &U256, hints: &[SlotHint], depth: usize) -> Option<(usize, Vec<Key>)> {
         if c[..24].iter().all(|&b| b == 0) {
             let n = u64::from_be_bytes(c[24..].try_into().unwrap()) as usize;
             if n < self.storage.len() {
@@ -152,6 +176,16 @@ fn join(a: &Abs, b: &Abs) -> Abs {
     }
 }
 
+/// The variable and keys of `var[keys..][key]`, if `var` has a level left.
+pub(crate) fn index(facts: &Facts, base: Option<(usize, Vec<Key>)>, key: Key) -> Option<(usize, Vec<Key>)> {
+    let (var, mut keys) = base?;
+    if keys.len() >= facts.storage[var].1 {
+        return None;
+    }
+    keys.push(key);
+    Some((var, keys))
+}
+
 fn key(a: &Abs) -> Key {
     if *a == Abs::Caller { Key::Caller } else { Key::Any }
 }
@@ -173,7 +207,7 @@ impl Walk<'_, '_> {
         let abs = self.values(f, &env);
         let slot = |v: ValueId| match &abs[v.index()] {
             Abs::Slot(var, keys) => Some((*var, keys.clone())),
-            Abs::Const(c) => self.v.const_slot(c, &f.slot_hints, 0),
+            Abs::Const(c) => self.v.facts.const_slot(c, &f.slot_hints, 0),
             _ => None,
         };
         for b in &f.blocks {
@@ -182,17 +216,17 @@ impl Walk<'_, '_> {
                 let kind = match &inst.kind {
                     InstKind::Op(Op::Sstore, args) => {
                         let (var, keys) = slot(args[0])
-                            .filter(|(var, keys)| keys.len() == self.v.storage[*var].1)
+                            .filter(|(var, keys)| keys.len() == self.v.facts.storage[*var].1)
                             .ok_or_else(|| {
                                 internal(
                                     inst.span,
                                     format!("cannot tell which variable a store in `{}` writes", f.name),
                                 )
                             })?;
-                        EffectKind::Write(self.v.storage[var].0.to_string(), keys)
+                        EffectKind::Write(self.v.facts.storage[var].0.to_string(), keys)
                     }
                     InstKind::Log { topic0, .. } => {
-                        let ev = self.v.events.get(topic0).ok_or_else(|| {
+                        let ev = self.v.facts.events.get(topic0).ok_or_else(|| {
                             internal(inst.span, format!("a log in `{}` has a topic no event has", f.name))
                         })?;
                         EffectKind::Emit(ev.to_string())
@@ -222,14 +256,7 @@ impl Walk<'_, '_> {
     }
 
     fn note(&mut self, kind: EffectKind, span: Span) {
-        let mut text = match &kind {
-            EffectKind::Write(var, keys) => {
-                let keys: String = keys.iter().map(|k| format!("[{k}]")).collect();
-                format!("write `{var}{keys}`")
-            }
-            EffectKind::Send(to) => format!("send ETH to `{to}`"),
-            EffectKind::Emit(ev) => format!("emit `{ev}`"),
-        };
+        let mut text = kind.describe();
         let span = match &self.site {
             Some((call, callee)) => {
                 text.push_str(&format!(" through `{callee}`"));
@@ -264,11 +291,11 @@ impl Walk<'_, '_> {
                     InstKind::Op(Op::MapSlot, args) => {
                         let base = match &abs[args[1].index()] {
                             Abs::Slot(var, keys) => Some((*var, keys.clone())),
-                            Abs::Const(c) => self.v.const_slot(c, &f.slot_hints, 0),
+                            Abs::Const(c) => self.v.facts.const_slot(c, &f.slot_hints, 0),
                             _ => None,
                         };
                         match base {
-                            Some((var, mut keys)) if keys.len() < self.v.storage[var].1 => {
+                            Some((var, mut keys)) if keys.len() < self.v.facts.storage[var].1 => {
                                 keys.push(key(&abs[args[0].index()]));
                                 Abs::Slot(var, keys)
                             }

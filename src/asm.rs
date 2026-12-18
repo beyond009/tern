@@ -56,7 +56,13 @@ pub mod op {
 
     /// (name, items popped, items pushed) for every opcode the compiler emits.
     pub fn info(op: u8) -> (&'static str, usize, usize) {
-        match op {
+        try_info(op).unwrap_or_else(|| panic!("opcode {op:#04x} has no stack info"))
+    }
+
+    /// Like [`info`], or `None` for an opcode the compiler never emits (and for
+    /// `PUSHn`, `DUPn`, `SWAPn` and `JUMPDEST`, which are items of their own).
+    pub fn try_info(op: u8) -> Option<(&'static str, usize, usize)> {
+        Some(match op {
             STOP => ("STOP", 0, 0),
             ADD => ("ADD", 2, 1),
             MUL => ("MUL", 2, 1),
@@ -100,8 +106,8 @@ pub mod op {
             CALL => ("CALL", 7, 1),
             RETURN => ("RETURN", 2, 0),
             REVERT => ("REVERT", 2, 0),
-            _ => panic!("opcode {op:#04x} has no stack info"),
-        }
+            _ => return None,
+        })
     }
 }
 

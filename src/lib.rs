@@ -22,6 +22,7 @@ pub mod parser;
 pub mod schedule;
 pub mod u256;
 pub mod validate;
+pub mod validate_evm;
 
 pub use codegen::{Compiled, Pipeline};
 pub use error::{Error, Result};

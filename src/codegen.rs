@@ -102,6 +102,8 @@ pub fn generate(c: &Contract, pipeline: Pipeline) -> Result<Compiled> {
     crate::validate::validate(c, &rt.ir)?;
     let runtime_asm = rt.asm;
     let runtime = runtime_asm.assemble();
+    let hints: Vec<_> = rt.ir.iter().flat_map(|f| f.slot_hints.iter().copied()).collect();
+    crate::validate_evm::validate_runtime(c, &runtime, &hints)?;
 
     let mut init = Gen::new(c, pipeline);
     init.init_entry(runtime.len())?;
@@ -112,6 +114,8 @@ pub fn generate(c: &Contract, pipeline: Pipeline) -> Result<Compiled> {
     init.asm.items.push(Item::Mark(init_end));
     let init_asm = init.asm;
     let mut initcode = init_asm.assemble();
+    let hints: Vec<_> = init.ir.iter().flat_map(|f| f.slot_hints.iter().copied()).collect();
+    crate::validate_evm::validate_init(c, &initcode, &hints)?;
     initcode.extend_from_slice(&runtime);
 
     let abi = public
