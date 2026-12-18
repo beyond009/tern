@@ -1,0 +1,58 @@
+// Sends and writes in every order the checks-effects-interactions rule cares about.
+contract Payout {
+    event Paid(indexed to: address, amount: u256);
+
+    storage owed: mapping(address => u256);
+    storage total: u256;
+    storage rounds: u256;
+
+    pub payable fn fund() {
+        owed[caller()] += callvalue();
+        total += callvalue();
+    }
+
+    fn settle(who: address) -> u256 {
+        let amount = owed[who];
+        owed[who] = 0;
+        total -= amount;
+        return amount;
+    }
+
+    fn pay(who: address, amount: u256) {
+        if amount > 0 {
+            send_value(who, amount);
+            emit Paid(who, amount);
+        }
+    }
+
+    pub fn claim() {
+        let amount = settle(caller());
+        pay(caller(), amount);
+    }
+
+    pub fn claim_many(n: u256) -> u256 {
+        let paid = 0;
+        rounds += 1;
+        while n > 0 {
+            n -= 1;
+            if owed[caller()] == 0 {
+                break;
+            }
+            paid += owed[caller()];
+        }
+        let amount = settle(caller());
+        if amount == 0 {
+            return paid;
+        }
+        pay(caller(), amount);
+        return paid + amount;
+    }
+
+    pub fn refund(b: bool) {
+        if b {
+            send_value(caller(), 1);
+            revert();
+        }
+        total += 1;
+    }
+}

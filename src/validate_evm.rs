@@ -22,6 +22,11 @@
 //! must return with the same number of values on every path. Recursion is solved
 //! by iterating a frame's summary to a fixpoint.
 //!
+//! It also checks [`crate::cei`]'s rule independently: no `SSTORE` may follow a
+//! `CALL` on any path, within a frame or across calls. Each state records the
+//! first `CALL` that may have run on a path to it; a callee's summary says
+//! whether it may store at all and whether it may return having called.
+//!
 //! Anything the analysis cannot explain fails validation: an opcode Tern never
 //! emits, a jump to a computed address, a store to a slot it cannot trace to a
 //! variable, a log whose topic is no event's.
@@ -110,6 +115,13 @@ enum Abs {
     Other,
 }
 
+fn first(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        _ => a.or(b),
+    }
+}
+
 fn join(a: &Abs, b: &Abs) -> Abs {
     match (a, b) {
         _ if a == b => a.clone(),
@@ -133,6 +145,8 @@ struct State {
     stack: Vec<Abs>,
     /// The scratch words at 0x00 and 0x20.
     mem: [Abs; 2],
+    /// The first `CALL` that may have run on some path to here.
+    sent: Option<usize>,
 }
 
 /// A callee frame: start address, and which arguments are `caller()`.
@@ -146,12 +160,18 @@ struct Summary {
     /// How many values the frame returns, and the value if there is one. `None`
     /// if no path returns.
     ret: Option<(usize, Abs)>,
+    /// The first `SSTORE` the frame, or a frame it calls, may run.
+    stores: Option<usize>,
+    /// The first `CALL` that may have run when the frame returns.
+    sent_on_return: Option<usize>,
 }
 
 /// Whether two summaries agree on everything but where effects were first seen,
 /// which can shift while a recursive frame is iterated.
 fn same(a: &Summary, b: &Summary) -> bool {
     a.ret == b.ret
+        && a.stores.is_some() == b.stores.is_some()
+        && a.sent_on_return.is_some() == b.sent_on_return.is_some()
         && a.effects.len() == b.effects.len()
         && a.effects.keys().all(|k| b.effects.contains_key(k))
 }
@@ -198,6 +218,12 @@ impl<'a> Engine<'a> {
 
     fn fail(&self, pc: usize, msg: &str) -> Error {
         fail(self.span, format!("{msg} at {pc:#06x}"))
+    }
+
+    /// A store (at `store`, reached from `pc`) after the call at `call`.
+    fn cei(&self, pc: usize, store: usize, call: usize) -> Error {
+        let via = if pc == store { String::new() } else { format!(" through the call at {pc:#06x}") };
+        fail(self.span, format!("SSTORE at {store:#06x}{via} may run after the CALL at {call:#06x}"))
     }
 
     fn slot(&self, a: &Abs) -> Option<(usize, Vec<Key>)> {
@@ -260,7 +286,7 @@ impl<'a> Engine<'a> {
         let mut states: HashMap<(usize, Option<Entry>, usize), State> = HashMap::new();
         let mut work = VecDeque::new();
         let height = stack.len();
-        states.insert((start, entry, height), State { stack, mem: [Abs::Other, Abs::Other] });
+        states.insert((start, entry, height), State { stack, mem: [Abs::Other, Abs::Other], sent: None });
         work.push_back((start, entry, height));
         let mut sum = Summary::default();
         while let Some(k) = work.pop_front() {
@@ -280,6 +306,7 @@ impl<'a> Engine<'a> {
                         let joined = State {
                             stack: old.stack.iter().zip(&nst.stack).map(|(a, b)| join(a, b)).collect(),
                             mem: [join(&old.mem[0], &nst.mem[0]), join(&old.mem[1], &nst.mem[1])],
+                            sent: first(old.sent, nst.sent),
                         };
                         if joined != *old {
                             *old = joined;
@@ -360,6 +387,7 @@ impl<'a> Engine<'a> {
                             }
                             Some((m, w)) => Some((m, join(&w, &v))),
                         };
+                        sum.sent_on_return = first(sum.sent_on_return, st.sent);
                         Ok(vec![])
                     }
                     Abs::Const(t) => {
@@ -380,6 +408,13 @@ impl<'a> Engine<'a> {
                         for ((kind, _), at) in callee.effects {
                             Self::effect(sum, kind, entry, at);
                         }
+                        if let Some(store) = callee.stores {
+                            sum.stores = first(sum.stores, Some(store));
+                            if let Some(call) = st.sent {
+                                return Err(self.cei(pc, store, call));
+                            }
+                        }
+                        st.sent = first(st.sent, callee.sent_on_return);
                         let Some((n, v)) = callee.ret else { return Ok(vec![]) };
                         st.stack.truncate(i);
                         for _ in 0..n {
@@ -465,6 +500,10 @@ impl<'a> Engine<'a> {
                     .slot(&slot)
                     .filter(|(var, keys)| keys.len() == self.facts.storage[*var].1)
                     .ok_or_else(|| self.fail(pc, "stores to a slot it cannot trace to a variable"))?;
+                sum.stores = first(sum.stores, Some(pc));
+                if let Some(call) = st.sent {
+                    return Err(self.cei(pc, pc, call));
+                }
                 Self::effect(sum, EffectKind::Write(self.facts.storage[var].0.to_string(), keys), entry, pc);
                 next(st)
             }
@@ -499,6 +538,7 @@ impl<'a> Engine<'a> {
                     st.mem = [Abs::Other, Abs::Other];
                 }
                 Self::effect(sum, EffectKind::Send(key(&to)), entry, pc);
+                st.sent = first(st.sent, Some(pc));
                 st.stack.push(Abs::Other);
                 next(st)
             }
@@ -616,6 +656,61 @@ mod tests {
     fn error(src: &str, code: &[u8]) -> String {
         let msg = validate_runtime(&contract(src), code, &[]).expect_err("must not validate").msg;
         msg.trim_start_matches("internal compiler error: bytecode validation failed: ").to_string()
+    }
+
+    /// Analyze hand-written code against a contract whose slot 0 is `total`.
+    fn analyze(code: &[u8]) -> std::result::Result<(), String> {
+        let c = contract("contract C { storage total: u256; }");
+        let facts = Facts::new(&c);
+        let mut e = Engine::new(code, &facts, &[], c.name.span);
+        e.frame(0, None, None).map(|_| ()).map_err(|e| e.msg)
+    }
+
+    // send_value(caller(), 1): call(gas, caller, 1, 0, 0, 0, 0), result dropped.
+    const SEND: [u8; 10] = [0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x33, 0x5a, 0xf1, 0x50];
+    // total = 1
+    const STORE: [u8; 4] = [0x60, 0x01, 0x5f, 0x55];
+
+    #[test]
+    fn a_store_after_a_call() {
+        let code = |a: &[u8], b: &[u8]| [a, b, &[op::STOP]].concat();
+        assert_eq!(analyze(&code(&STORE, &SEND)), Ok(()));
+        let err = analyze(&code(&SEND, &STORE)).unwrap_err();
+        assert!(err.ends_with("SSTORE at 0x000d may run after the CALL at 0x0008"), "{err}");
+    }
+
+    #[test]
+    fn a_store_after_a_call_through_internal_calls() {
+        // Call the frame at `first`, then the one at `second`, by the calling
+        // convention; the frames send (at 13) and store (at 25).
+        let code = |first: u8, second: u8| {
+            let mut c = vec![0x60, 5, 0x60, first, 0x56, 0x5b, 0x60, 11, 0x60, second, 0x56, 0x5b, op::STOP];
+            c.push(0x5b);
+            c.extend(SEND);
+            c.push(0x56);
+            c.push(0x5b);
+            c.extend(STORE);
+            c.push(0x56);
+            c
+        };
+        assert_eq!(analyze(&code(25, 13)), Ok(()));
+        let err = analyze(&code(13, 25)).unwrap_err();
+        assert!(
+            err.ends_with("SSTORE at 0x001d through the call at 0x000a may run after the CALL at 0x0016"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_store_after_a_call_in_a_loop() {
+        // loop: total = 1; send; goto loop. The store of the second iteration
+        // follows the call of the first.
+        let mut code = vec![0x5b];
+        code.extend(STORE);
+        code.extend(SEND);
+        code.extend([0x5f, 0x56]); // jump 0
+        let err = analyze(&code).unwrap_err();
+        assert!(err.ends_with("SSTORE at 0x0004 may run after the CALL at 0x000d"), "{err}");
     }
 
     #[test]

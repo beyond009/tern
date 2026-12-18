@@ -9,6 +9,7 @@
 pub mod abi;
 pub mod asm;
 pub mod ast;
+pub mod cei;
 pub mod check;
 pub mod codegen;
 pub mod effects;
@@ -62,5 +63,6 @@ fn parse_and_check(src: &str) -> Result<ast::Contract> {
     let contract = parser::parse(tokens)?;
     check::check(&contract)?;
     effects::verify(&contract)?;
+    cei::verify(&contract)?;
     Ok(contract)
 }

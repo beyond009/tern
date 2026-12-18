@@ -129,6 +129,23 @@ explain (a computed jump, an unknown opcode, a store to an untraceable slot), fa
 compiled bytecode (a `CALLER` turned into `ADDRESS`, two selectors swapped in the dispatcher, a wrong event
 topic, a wrong slot) and expect each to be caught.
 
+### Checks-effects-interactions
+
+`send_value` forwards all remaining gas, so the recipient can call back in before the sender finishes. Tern
+therefore rejects any function that may write storage after it may have sent ETH, on any path and through any
+internal call (`src/cei.rs`). Emitting events and reading storage after a send are allowed.
+
+```text
+error: `withdraw` may write `deposits` after `send_value`, so a re-entrant call would see storage not yet updated; write storage before sending ETH (checks-effects-interactions)
+ --> bank.tern:5:9
+  |
+5 |         deposits[caller()] -= amount;
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+The bytecode validator checks the same rule on its own: no `SSTORE` may follow a `CALL` on any path through the
+deployed code, including through internal calls and around loops.
+
 `tern --graph` draws the same analysis as an SVG: each entry point with what it may write, send, emit and
 read, and its proven declaration. A missing line means the effect cannot happen.
 
