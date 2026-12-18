@@ -99,6 +99,7 @@ pub fn generate(c: &Contract, pipeline: Pipeline) -> Result<Compiled> {
     rt.dispatcher(&public)?;
     rt.functions(public.iter().map(|f| f.name.name.as_str()).collect())?;
     rt.helpers();
+    crate::validate::validate(c, &rt.ir)?;
     let runtime_asm = rt.asm;
     let runtime = runtime_asm.assemble();
 
@@ -106,6 +107,7 @@ pub fn generate(c: &Contract, pipeline: Pipeline) -> Result<Compiled> {
     init.init_entry(runtime.len())?;
     init.functions(c.init.iter().map(|f| f.name.name.as_str()).collect())?;
     init.helpers();
+    crate::validate::validate(c, &init.ir)?;
     let init_end = init.init_end;
     init.asm.items.push(Item::Mark(init_end));
     let init_asm = init.asm;
@@ -132,6 +134,8 @@ struct Loop {
 
 struct Gen<'a> {
     pipeline: Pipeline,
+    /// The IR of every function compiled through it, for [`crate::validate`].
+    ir: Vec<crate::ir::Function>,
     asm: Asm,
     storage: HashMap<&'a str, u64>,
     events: HashMap<&'a str, &'a EventDecl>,
@@ -161,6 +165,7 @@ impl<'a> Gen<'a> {
         let events = c.events.iter().map(|e| (e.name.name.as_str(), e)).collect();
         Gen {
             pipeline,
+            ir: vec![],
             asm,
             storage,
             events,
@@ -442,7 +447,9 @@ impl<'a> Gen<'a> {
             if self.pipeline == Pipeline::Optimized {
                 opt::optimize(&mut ir)?;
             }
-            return schedule::emit_function(self, &ir);
+            schedule::emit_function(self, &ir)?;
+            self.ir.push(ir);
+            return Ok(());
         }
         self.label(self.fn_labels[f.name.name.as_str()]);
         // Frame on entry: [ret, arg0, .., argN].

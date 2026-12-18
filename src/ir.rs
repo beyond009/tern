@@ -262,6 +262,18 @@ pub struct Function {
     pub blocks: Vec<Block>,
     pub insts: Vec<Inst>,
     consts: HashMap<U256, ValueId>,
+    /// Mapping slots that SCCP computed at compile time. They let
+    /// [`crate::validate`] tell which mapping a constant slot belongs to, and are
+    /// only evidence: it recomputes each hash before believing it.
+    pub slot_hints: Vec<SlotHint>,
+}
+
+/// `hash` is `keccak256(key . slot)`: what `mapslot key, slot` folded to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotHint {
+    pub hash: U256,
+    pub key: U256,
+    pub slot: U256,
 }
 
 impl Function {
@@ -276,6 +288,7 @@ impl Function {
             blocks: vec![Block::default()],
             insts: vec![],
             consts: HashMap::new(),
+            slot_hints: vec![],
             param_names: vec![],
         };
         f.ret_addr = f.append(BlockId::ENTRY, InstKind::RetAddr, span);

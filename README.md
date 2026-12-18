@@ -112,6 +112,13 @@ error: `withdraw` may write `deposits[*]`, but it declares only `writes(deposits
 reassigned. A declaration is checked without assuming anything about the function's own arguments, so it
 holds for every call site. Functions without a declaration are not constrained.
 
+On `--ssa` and `--opt`, the compiler then checks its own work (translation validation): it recomputes every
+function's effects from the IR handed to the backend and fails the build if any of them is not an effect of the
+source, so a lowering or optimizer bug cannot silently break a proven declaration. The check works from the IR
+alone: it recognizes variables by slot, mapping entries by following `mapslot` chains, and events by their
+`topic0` hash. Where SCCP hashed a mapping slot at compile time, it leaves a hint, which the check believes
+only after hashing it again. The direct pipeline has no IR and is not validated.
+
 `tern --graph` draws the same analysis as an SVG: each entry point with what it may write, send, emit and
 read, and its proven declaration. A missing line means the effect cannot happen.
 

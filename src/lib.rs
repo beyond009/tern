@@ -21,6 +21,7 @@ pub mod opt;
 pub mod parser;
 pub mod schedule;
 pub mod u256;
+pub mod validate;
 
 pub use codegen::{Compiled, Pipeline};
 pub use error::{Error, Result};

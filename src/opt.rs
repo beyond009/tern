@@ -21,7 +21,7 @@ use std::collections::HashSet;
 
 use crate::abi;
 use crate::error::Result;
-use crate::ir::{BlockId, Function, InstKind, Op, Terminator, ValueId};
+use crate::ir::{BlockId, Function, InstKind, Op, SlotHint, Terminator, ValueId};
 use crate::u256::{self, U256};
 
 pub fn optimize(f: &mut Function) -> Result<()> {
@@ -245,6 +245,15 @@ fn rewrite(f: &mut Function, lat: &[Lat], exec_block: &[bool]) -> bool {
             if let Lat::Const(c) = lat[v.index()]
                 && f.inst(v).kind.has_result()
             {
+                if let InstKind::Op(Op::MapSlot, args) = &f.inst(v).kind {
+                    // An operand may be a constant this loop just created, past `lat`.
+                    let known = |a: ValueId| match lat.get(a.index()) {
+                        Some(Lat::Const(c)) => *c,
+                        _ => *f.as_const(a).expect("a constant mapslot has constant operands"),
+                    };
+                    let hint = SlotHint { hash: c, key: known(args[0]), slot: known(args[1]) };
+                    f.slot_hints.push(hint);
+                }
                 let k = f.konst(c);
                 f.replace_uses(v, k);
                 changed = true;

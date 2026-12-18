@@ -123,8 +123,18 @@ pub fn verify(c: &Contract) -> Result<()> {
     Ok(())
 }
 
+/// What `f` may do, through everything it calls, for arguments about which
+/// nothing is known: the effects [`crate::validate`] holds the IR to.
+pub fn function_effects(c: &Contract, f: &FnDecl) -> Effects {
+    let fns: HashMap<&str, &FnDecl> = c.fns.iter().map(|f| (f.name.name.as_str(), f)).collect();
+    let storage: HashSet<&str> = c.storage.iter().map(|s| s.name.name.as_str()).collect();
+    let mut w = Walker::new(&fns, &storage, f, None);
+    w.function(f, vec![false; f.params.len()]);
+    w.out
+}
+
 /// Whether every key `p` can reach is also reachable through `q`.
-fn covers(q: &KeyPattern, p: &KeyPattern) -> bool {
+pub fn covers(q: &KeyPattern, p: &KeyPattern) -> bool {
     q.len() == p.len() && q.iter().zip(p).all(|(q, p)| *q == Key::Any || q == p)
 }
 
